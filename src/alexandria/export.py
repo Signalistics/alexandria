@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -12,16 +11,14 @@ import yaml
 
 from .model import EVERYONE, UnitKind, UnitStatus, utcnow
 from .security.acl import normalize, visible
+from .text import slugify
 
 if TYPE_CHECKING:
     from .app import App
 
-_SLUG = re.compile(r"[^a-z0-9-]+")
-
 
 def _slugify(text: str) -> str:
-    s = _SLUG.sub("-", text.strip().lower().replace(" ", "-")).strip("-")
-    return re.sub(r"-{2,}", "-", s)[:60] or "skill"
+    return slugify(text, max_len=60) or "skill"
 
 
 def export_okf(

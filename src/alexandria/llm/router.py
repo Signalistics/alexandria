@@ -192,6 +192,11 @@ class LLMRouter:
         self.transport = transport
         self._endpoints: dict[str, Endpoint] = {}
 
+    def close(self) -> None:
+        for ep in self._endpoints.values():
+            ep.client.close()
+        self._endpoints.clear()
+
     def ref(self, role: str, purpose: str) -> ModelRef:
         return self.cfg.resolve_model(role, purpose)
 

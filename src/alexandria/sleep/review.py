@@ -6,6 +6,8 @@ between concurrent HTTP/CLI reviews and background wake/sleep cycles.
 
 from __future__ import annotations
 
+import collections
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -21,6 +23,7 @@ from ..model import (
     UnitStatus,
     utcnow,
 )
+from ..security import acl as acl_mod
 
 if TYPE_CHECKING:
     from ..app import App
@@ -73,11 +76,11 @@ def _cascade_dirty_dependents(app: App, unit_ids: list[str], *, reason: str | No
 
 def _mark_descendants_stale(app: App, root_change_id: str, reason: str) -> None:
     """Transitively mark all pending changes depending on `root_change_id` as STALE."""
-    queue = [root_change_id]
+    queue: collections.deque[str] = collections.deque([root_change_id])
     seen: set[str] = set()
     now = utcnow()
     while queue:
-        parent_id = queue.pop(0)
+        parent_id = queue.popleft()
         for child in app.index.dependent_changes(parent_id):
             if child.id in seen:
                 continue
@@ -335,14 +338,28 @@ def clear_regression(app: App) -> None:
         conn.execute("DELETE FROM meta WHERE key=?", (REGRESSION_KEY,))
 
 
-def describe_change(app: App, change: Change) -> dict[str, object]:
-    targets = [u for tid in change.target_ids if (u := app.index.get_unit(tid)) is not None]
+def describe_change(
+    app: App,
+    change: Change,
+    *,
+    caller_groups: Sequence[str] | None = None,
+) -> dict[str, object]:
+    targets_map = app.index.units_by_id(change.target_ids) if change.target_ids else {}
+    targets = [
+        u
+        for tid in change.target_ids
+        if (u := targets_map.get(tid)) is not None and (caller_groups is None or acl_mod.visible(u.acl, caller_groups))
+    ]
+    dep = app.index.get_change(change.depends_on) if change.depends_on else None
+    if dep is not None and caller_groups is not None:
+        if dep.unit is not None and not acl_mod.visible(dep.unit.acl, caller_groups):
+            dep = None
+        elif dep.target_ids:
+            dep_targets = app.index.units_by_id(dep.target_ids)
+            if any(not acl_mod.visible(u.acl, caller_groups) for u in dep_targets.values()):
+                dep = None
     return {
         "change": change.model_dump(mode="json"),
         "targets": [t.model_dump(mode="json") for t in targets],
-        "depends_on": (
-            dep.model_dump(mode="json")
-            if change.depends_on and (dep := app.index.get_change(change.depends_on))
-            else None
-        ),
+        "depends_on": dep.model_dump(mode="json") if dep is not None else None,
     }

@@ -22,9 +22,7 @@ from ..ingest.wake import run_wake
 from ..model import (
     EVERYONE,
     Caller,
-    ChangeStatus,
     Role,
-    Signal,
     SignalKind,
     SignalStatus,
     UnitKind,
@@ -32,22 +30,28 @@ from ..model import (
 )
 from ..people import build_digest
 from ..people import find_experts as find_experts_fn
-from ..security.acl import combine, normalize, visible
+from ..security.acl import visible
 from ..security.auth import normalize_caller_groups
 from ..sleep.anticipate import promoted_ids
 from ..sleep.cycle import run_sleep as run_sleep_cycle
-from ..sleep.review import approve, describe_change, reject, retire_unit, verify_unit
+from ..sleep.review import approve, reject, retire_unit, verify_unit
 from ..store.bisect import bisect_retrieval
 from ..store.search import SearchFilters, hybrid_search
 from .answer import ask
 from .context import build_query_context
+from .service import (
+    build_inbox_payload,
+    change_visible,
+    create_flag,
+    get_document_detail,
+    list_subject_summaries,
+)
 
 if TYPE_CHECKING:
     from ..app import App
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
-REPORTS = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
-CHANGES = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+MUTATING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 
 REQUEST_CALLER: ContextVar[Caller | None] = ContextVar("alexandria_mcp_caller", default=None)
 
@@ -66,10 +70,12 @@ def build_context(app: App, caller: Caller, *, max_chars: int | None = None) -> 
     lines = [f"# {app.cfg.name}", "", USAGE.format(name=app.cfg.name)]
 
     # Usage-promoted active units (refreshed only on sleep for prompt-cache stability).
+    promo_ids = promoted_ids(app)
+    promo_map = app.index.units_by_id(promo_ids) if promo_ids else {}
     hot = [
         u
-        for uid in promoted_ids(app)
-        if (u := app.index.get_unit(uid)) is not None
+        for uid in promo_ids
+        if (u := promo_map.get(uid)) is not None
         and u.status == UnitStatus.ACTIVE
         and not u.dirty
         and visible(u.acl, caller.groups)
@@ -80,31 +86,24 @@ def build_context(app: App, caller: Caller, *, max_chars: int | None = None) -> 
             first_line = next((ln.strip() for ln in u.body.splitlines() if ln.strip()), "")[:160]
             lines.append(f"- **{u.title}** (`{u.id}`): {first_line}")
 
-    docs = [d for d in app.index.list_documents() if visible(d.acl, caller.groups)]
-    units = [u for u in app.index.list_units(statuses=[UnitStatus.ACTIVE.value]) if visible(u.acl, caller.groups)]
-
-    doc_counts = collections.Counter(d.subject for d in docs)
-    unit_counts = collections.Counter(u.subject for u in units if u.kind != UnitKind.BRIEF)
-    brief_subjects = {u.subject for u in units if u.kind == UnitKind.BRIEF}
-    subjects = sorted(set(doc_counts) | set(unit_counts) | brief_subjects)
-
+    subjects = list_subject_summaries(app, caller.groups)
     if subjects:
         lines.extend(["", "## Subjects", ""])
-        for subj in subjects[:30]:
+        for s in subjects[:30]:
             parts = []
-            if doc_counts[subj]:
-                parts.append(f"{doc_counts[subj]} docs")
-            if unit_counts[subj]:
-                parts.append(f"{unit_counts[subj]} units")
-            if subj in brief_subjects:
+            if s["documents"]:
+                parts.append(f"{s['documents']} docs")
+            if s["units"]:
+                parts.append(f"{s['units']} units")
+            if s["has_brief"]:
                 parts.append("brief ready")
-            lines.append(f"- `{subj}`: {', '.join(parts)}")
+            lines.append(f"- `{s['subject']}`: {', '.join(parts)}")
 
     gaps = [
         s
         for s in app.index.list_signals(kind=SignalKind.UNANSWERED, status=SignalStatus.OPEN)
         if visible(s.acl, caller.groups)
-    ][:5]
+    ][: app.cfg.context.gaps]
     if gaps:
         lines.extend(["", "## Open knowledge gaps (do not guess)", ""])
         for g in gaps:
@@ -170,50 +169,37 @@ def build_mcp_server(
     def list_subjects(ctx: Context | None = None) -> list[dict[str, Any]]:
         """List all visible subjects with canonical document counts, distilled unit counts, and briefs."""
         caller = current_caller(ctx, "mcp:list_subjects")
-        docs = [d for d in app.index.list_documents() if visible(d.acl, caller.groups)]
-        units = [u for u in app.index.list_units(statuses=[UnitStatus.ACTIVE.value]) if visible(u.acl, caller.groups)]
-        doc_c = collections.Counter(d.subject for d in docs)
-        unit_c = collections.Counter(u.subject for u in units if u.kind != UnitKind.BRIEF)
-        briefs = {u.subject for u in units if u.kind == UnitKind.BRIEF}
-        return [
-            {
-                "subject": subj,
-                "documents": doc_c[subj],
-                "units": unit_c[subj],
-                "has_brief": subj in briefs,
-            }
-            for subj in sorted(set(doc_c) | set(unit_c) | briefs)
-        ]
+        return list_subject_summaries(app, caller.groups)
 
     @mcp.tool(annotations=READ_ONLY)
     def browse_subject(subject: str, ctx: Context | None = None) -> dict[str, Any]:
         """Browse one subject: its visible canonical documents, distilled units, and briefs."""
         caller = current_caller(ctx, "mcp:browse_subject")
-        docs = [d for d in app.index.list_documents(subject=subject) if visible(d.acl, caller.groups)]
+        docs = [d for d in app.index.list_document_summaries(subject=subject) if visible(d["acl"], caller.groups)]
         units = [
             u
-            for u in app.index.list_units(subject=subject, statuses=[UnitStatus.ACTIVE.value])
-            if visible(u.acl, caller.groups)
+            for u in app.index.list_unit_summaries(subject=subject, statuses=[UnitStatus.ACTIVE.value])
+            if visible(u["acl"], caller.groups)
         ]
         return {
             "subject": subject,
             "documents": [
                 {
-                    "id": d.id,
-                    "uri": d.uri,
-                    "title": d.title,
-                    "bucket": d.bucket,
-                    "status": d.doc_status,
-                    "superseded_by": d.superseded_by,
+                    "id": d["id"],
+                    "uri": d["uri"],
+                    "title": d["title"],
+                    "bucket": d["bucket"],
+                    "status": d["doc_status"],
+                    "superseded_by": d["superseded_by"],
                 }
                 for d in docs
             ],
             "units": [
                 {
-                    "id": u.id,
-                    "kind": u.kind.value,
-                    "title": u.title,
-                    "dirty": u.dirty,
+                    "id": u["id"],
+                    "kind": u["kind"],
+                    "title": u["title"],
+                    "dirty": u["dirty"],
                 }
                 for u in units
             ],
@@ -277,34 +263,10 @@ def build_mcp_server(
     def get_document(doc_id: str, ctx: Context | None = None) -> dict[str, Any]:
         """Fetch a canonical Layer 1 document with its front matter, wikilinks, and linked distilled units."""
         caller = current_caller(ctx, "mcp:get_document")
-        doc = app.index.get_document(doc_id)
-        if doc is None or not visible(doc.acl, caller.groups):
+        detail = get_document_detail(app, doc_id, caller)
+        if detail is None:
             raise ToolError(f"document not found or not accessible: {doc_id}")
-        links = app.index.links_for_document(doc.id)
-        linked_units = [
-            u
-            for u in app.index.units_citing_document(doc.id)
-            if visible(u.acl, caller.groups) and (u.status != UnitStatus.DRAFT or caller.is_reviewer)
-        ]
-        return {
-            "id": doc.id,
-            "source": doc.source,
-            "uri": doc.uri,
-            "title": doc.title,
-            "subject": doc.subject,
-            "bucket": doc.bucket,
-            "status": doc.doc_status,
-            "superseded_by": doc.superseded_by,
-            "front_matter": doc.front_matter,
-            "text": doc.text,
-            "links": {
-                "outbound": [lk.model_dump() for lk in links["outbound"]],
-                "inbound": [lk.model_dump() for lk in links["inbound"]],
-            },
-            "distilled_units": [
-                {"id": u.id, "kind": u.kind.value, "title": u.title, "dirty": u.dirty} for u in linked_units
-            ],
-        }
+        return detail
 
     @mcp.tool(annotations=READ_ONLY)
     def get_unit(unit_id: str, ctx: Context | None = None) -> dict[str, Any]:
@@ -359,19 +321,7 @@ def build_mcp_server(
             "answered": ans.answered,
             "abstention_reason": ans.abstention_reason,
             "answer": ans.text,
-            "citations": [
-                {
-                    "n": c.n,
-                    "kind": c.kind,
-                    "id": c.id,
-                    "title": c.title,
-                    "uri": c.uri,
-                    "doc_id": c.doc_id,
-                    "stale": c.stale,
-                    "dirty": c.dirty,
-                }
-                for c in ans.citations
-            ],
+            "citations": [c.to_dict() for c in ans.citations],
         }
 
     @mcp.tool(annotations=READ_ONLY)
@@ -430,7 +380,7 @@ def build_mcp_server(
             allow_acl_diagnostics=caller.is_admin,
         ).to_dict()
 
-    @mcp.tool(annotations=REPORTS)
+    @mcp.tool(annotations=MUTATING)
     def flag_knowledge(
         description: str,
         suggested_update: str | None = None,
@@ -440,27 +390,17 @@ def build_mcp_server(
     ) -> dict[str, Any]:
         """Report missing, outdated, or wrong knowledge for human review (agents never edit directly)."""
         caller = current_caller(ctx, "mcp:flag_knowledge")
-        sig_acl = normalize(caller.groups)
-        if unit_id:
-            target_u = app.index.get_unit(unit_id)
-            if target_u is None or not visible(target_u.acl, caller.groups):
-                raise ToolError(f"referenced unit not found or not accessible: {unit_id}")
-            sig_acl = combine([sig_acl, target_u.acl])
-        if doc_id:
-            target_d = app.index.get_document(doc_id)
-            if target_d is None or not visible(target_d.acl, caller.groups):
-                raise ToolError(f"referenced document not found or not accessible: {doc_id}")
-            sig_acl = combine([sig_acl, target_d.acl])
-        sig = Signal(
-            kind=SignalKind.FLAG,
-            text=description.strip(),
-            suggested_update=suggested_update.strip() if suggested_update else None,
-            unit_id=unit_id,
-            doc_id=doc_id,
-            reporter=caller.name,
-            acl=sig_acl,
-        )
-        app.index.add_signal(sig)
+        try:
+            sig = create_flag(
+                app,
+                caller,
+                description,
+                suggested_update=suggested_update,
+                unit_id=unit_id,
+                doc_id=doc_id,
+            )
+        except LookupError as e:
+            raise ToolError(str(e)) from e
         return {"id": sig.id, "status": sig.status.value}
 
     @mcp.tool(annotations=READ_ONLY)
@@ -475,7 +415,7 @@ def build_mcp_server(
         caller = current_caller(ctx, "mcp:find_experts")
         return find_experts_fn(app, topic_or_question, caller, k=max(1, min(k, 20)))
 
-    @mcp.tool(annotations=CHANGES)
+    @mcp.tool(annotations=MUTATING)
     def run_ingest(ctx: Context | None = None) -> dict[str, Any]:
         """Trigger an incremental wake sync (reviewer/admin only)."""
         caller = current_caller(ctx, "mcp:run_ingest")
@@ -490,38 +430,13 @@ def build_mcp_server(
             raise ToolError(f"{action} requires reviewer or admin role; this caller is read-only")
         return caller
 
-    def _change_visible(change: Any, caller: Caller) -> bool:
-        if change.unit is not None and not visible(change.unit.acl, caller.groups):
-            return False
-        for tid in change.target_ids:
-            t = app.index.get_unit(tid)
-            if t is not None and not visible(t.acl, caller.groups):
-                return False
-        return True
-
     @mcp.tool(annotations=READ_ONLY)
     def inbox(ctx: Context | None = None) -> dict[str, Any]:
         """List pending review changes, open flags, unanswered gaps, and vault upkeep (reviewer/admin only)."""
         caller = _require_reviewer_mcp(ctx, "mcp:inbox")
-        pending = [
-            describe_change(app, c)
-            for c in app.index.list_changes(status=ChangeStatus.PENDING)
-            if _change_visible(c, caller)
-        ]
-        flags = [
-            s.model_dump(mode="json")
-            for s in app.index.list_signals(kind=SignalKind.FLAG, status=SignalStatus.OPEN)
-            if visible(s.acl, caller.groups)
-        ]
-        gaps = [
-            s.model_dump(mode="json")
-            for s in app.index.list_signals(kind=SignalKind.UNANSWERED, status=SignalStatus.OPEN)
-            if visible(s.acl, caller.groups)
-        ]
-        lint_items = [i.model_dump() for i in app.visible_lint_issues(caller)[:50]]
-        return {"pending_changes": pending, "flags": flags, "gaps": gaps, "lint_issues": lint_items}
+        return build_inbox_payload(app, caller, include_auto_applied=False, lint_limit=50)
 
-    @mcp.tool(annotations=CHANGES)
+    @mcp.tool(annotations=MUTATING)
     def approve_change(
         change_id: str,
         title: str | None = None,
@@ -533,7 +448,7 @@ def build_mcp_server(
         """Approve a pending distilled knowledge change (reviewer/admin only)."""
         caller = _require_reviewer_mcp(ctx, "mcp:approve_change")
         chg = app.index.get_change(change_id)
-        if chg is None or not _change_visible(chg, caller):
+        if chg is None or not change_visible(app, chg, caller.groups):
             raise ToolError(f"change not found or not accessible: {change_id}")
         try:
             res = approve(
@@ -549,12 +464,12 @@ def build_mcp_server(
             raise ToolError(str(e)) from e
         return res.model_dump(mode="json")
 
-    @mcp.tool(annotations=CHANGES)
+    @mcp.tool(annotations=MUTATING)
     def reject_change(change_id: str, note: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
         """Reject a pending distilled knowledge change (reviewer/admin only)."""
         caller = _require_reviewer_mcp(ctx, "mcp:reject_change")
         chg = app.index.get_change(change_id)
-        if chg is None or not _change_visible(chg, caller):
+        if chg is None or not change_visible(app, chg, caller.groups):
             raise ToolError(f"change not found or not accessible: {change_id}")
         try:
             res = reject(app, change_id, by=caller.name, note=note)
@@ -562,7 +477,7 @@ def build_mcp_server(
             raise ToolError(str(e)) from e
         return res.model_dump(mode="json")
 
-    @mcp.tool(annotations=CHANGES)
+    @mcp.tool(annotations=MUTATING)
     def verify_knowledge(unit_id: str, ctx: Context | None = None) -> dict[str, Any]:
         """Confirm a distilled unit is still true (reviewer/admin only)."""
         caller = _require_reviewer_mcp(ctx, "mcp:verify_unit")
@@ -571,7 +486,7 @@ def build_mcp_server(
             raise ToolError(f"unit not found or not accessible: {unit_id}")
         return verify_unit(app, unit_id, by=caller.name).model_dump(mode="json")
 
-    @mcp.tool(annotations=CHANGES)
+    @mcp.tool(annotations=MUTATING)
     def retire_knowledge(unit_id: str, note: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
         """Archive/retire a distilled unit (reviewer/admin only)."""
         caller = _require_reviewer_mcp(ctx, "mcp:retire_unit")
@@ -580,7 +495,7 @@ def build_mcp_server(
             raise ToolError(f"unit not found or not accessible: {unit_id}")
         return retire_unit(app, unit_id, by=caller.name, note=note).model_dump(mode="json")
 
-    @mcp.tool(annotations=CHANGES)
+    @mcp.tool(annotations=MUTATING)
     def run_sleep(ctx: Context | None = None) -> dict[str, Any]:
         """Run one sleep curation cycle (reviewer/admin only)."""
         _require_reviewer_mcp(ctx, "mcp:run_sleep")

@@ -89,13 +89,13 @@ def judge_answer(app: App, question: str, reference: str, candidate: str) -> Jud
 
 def rehearse(app: App, run_id: str, touched: set[str]) -> RehearsalReport:
     rep = RehearsalReport()
-    candidates: list[Probe] = []
-    for p in app.index.active_probes():
-        if p.unit_id in touched:
-            continue
-        u = app.index.get_unit(p.unit_id)
-        if u is not None and u.status == UnitStatus.ACTIVE and u.version == p.unit_version:
-            candidates.append(p)
+    probes = [p for p in app.index.active_probes() if p.unit_id not in touched]
+    units = app.index.units_by_id([p.unit_id for p in probes]) if probes else {}
+    candidates = [
+        p
+        for p in probes
+        if (u := units.get(p.unit_id)) is not None and u.status == UnitStatus.ACTIVE and u.version == p.unit_version
+    ]
     rng = random.Random(run_id)  # noqa: S311 -- deterministic sampling, not security
     sample = rng.sample(candidates, min(app.cfg.sleep.probe_sample, len(candidates)))
     for p in sample:
@@ -123,6 +123,39 @@ def rehearse(app: App, run_id: str, touched: set[str]) -> RehearsalReport:
     return rep
 
 
+def _propose_archive(
+    app: App,
+    u: KnowledgeUnit,
+    run_id: str,
+    rationale: str,
+    confidence: float,
+    rep: PruneReport,
+    pending_targets: set[str],
+) -> None:
+    archived = u.model_copy(
+        update={
+            "status": UnitStatus.ARCHIVED,
+            "dirty": False,
+            "dirty_reason": None,
+            "version": u.version + 1,
+            "updated_at": utcnow(),
+        }
+    )
+    chg = Change(
+        run_id=run_id,
+        op=Op.ARCHIVE,
+        needs_review=True,
+        unit=archived,
+        target_ids=[u.id],
+        target_versions={u.id: u.version},
+        rationale=rationale,
+        confidence=confidence,
+    )
+    app.index.save_change(chg)
+    rep.archive_proposals.append(chg)
+    pending_targets.add(u.id)
+
+
 def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
     """Reconcile dirty units whose sources/premises changed and propose ARCHIVE for orphaned units."""
     rep = PruneReport()
@@ -133,48 +166,53 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
         for tid in chg.target_ids
     }
 
-    # Pass 1: orphan check (all Layer 1 source docs deleted -> propose ARCHIVE once).
-    for u in app.index.list_units(statuses=[UnitStatus.ACTIVE.value]):
+    # Pass 1: orphan check (all Layer 1 source docs deleted -> propose ARCHIVE once), batched.
+    active_units = app.index.list_units(statuses=[UnitStatus.ACTIVE.value])
+    all_referenced_doc_ids = {
+        s.doc_id
+        for u in active_units
+        if u.kind != UnitKind.BRIEF
+        for s in u.sources
+        if s.doc_id and not s.doc_id.startswith(("signal:", "unit:"))
+    }
+    live_doc_ids = app.index.live_document_ids(all_referenced_doc_ids) if all_referenced_doc_ids else set()
+    for u in active_units:
         if u.kind == UnitKind.BRIEF or not u.sources:
             continue
         doc_refs = [s for s in u.sources if not s.doc_id.startswith(("signal:", "unit:"))]
         if not doc_refs:
             continue
-        live_docs = [d for s in doc_refs if (d := app.index.get_document(s.doc_id, include_traces=True)) is not None]
-        if not live_docs and u.id not in pending_targets:
-            archived = u.model_copy(
-                update={
-                    "status": UnitStatus.ARCHIVED,
-                    "dirty": False,
-                    "dirty_reason": None,
-                    "version": u.version + 1,
-                    "updated_at": utcnow(),
-                }
+        if not any(s.doc_id in live_doc_ids for s in doc_refs) and u.id not in pending_targets:
+            _propose_archive(
+                app,
+                u,
+                run_id,
+                "all source documents for this unit were deleted",
+                1.0,
+                rep,
+                pending_targets,
             )
-            chg = Change(
-                run_id=run_id,
-                op=Op.ARCHIVE,
-                needs_review=True,
-                unit=archived,
-                target_ids=[u.id],
-                target_versions={u.id: u.version},
-                rationale="all source documents for this unit were deleted",
-                confidence=1.0,
-            )
-            app.index.save_change(chg)
-            rep.archive_proposals.append(chg)
-            pending_targets.add(u.id)
 
     # Pass 2: fixed-point dirty reconciliation so premise -> dependent chains clean in one cycle.
+    doc_cache: dict[str, object] = {}
+
+    def _get_doc(doc_id: str):
+        if doc_id not in doc_cache:
+            doc_cache[doc_id] = app.index.get_document(doc_id, include_traces=True)
+        return doc_cache[doc_id]
+
     for _pass in range(10):
         progress = 0
-        for u in app.index.dirty_units():
-            if u.kind == UnitKind.BRIEF:
-                continue
+        dirty_list = [u for u in app.index.dirty_units() if u.kind != UnitKind.BRIEF]
+        if not dirty_list:
+            break
+        dep_ids = {dep_id for u in dirty_list for dep_id in u.depends_on}
+        dep_units = app.index.units_by_id(dep_ids) if dep_ids else {}
+        for u in dirty_list:
             # Check declared Layer 2 premise dependencies first.
             broken_premise: str | None = None
             for dep_id in u.depends_on:
-                prem = app.index.get_unit(dep_id)
+                prem = dep_units.get(dep_id)
                 if prem is None or prem.status != UnitStatus.ACTIVE or prem.dirty:
                     status_label = "missing" if prem is None else ("dirty" if prem.dirty else prem.status.value)
                     broken_premise = f"premise {dep_id} is {status_label}"
@@ -193,9 +231,7 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
                 progress += 1
                 continue
 
-            live_pairs = [
-                (s, d) for s in doc_refs if (d := app.index.get_document(s.doc_id, include_traces=True)) is not None
-            ]
+            live_pairs = [(s, d) for s in doc_refs if (d := _get_doc(s.doc_id)) is not None]
             if not live_pairs:
                 continue
             all_supported = all((not s.quote or quote_supported(s.quote, d.text)) for s, d in live_pairs)
@@ -205,32 +241,18 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
                     s.model_copy(update={"doc_hash": hash_by_doc.get(s.doc_id, s.doc_hash)}) for s in u.sources
                 ]
                 app.save_unit(u.model_copy(update={"sources": updated_sources, "dirty": False, "dirty_reason": None}))
-                app.vectors.set_units_dirty([u.id], dirty=False)
                 rep.dirty_reconciled += 1
                 progress += 1
             elif u.id not in pending_targets:
-                archived = u.model_copy(
-                    update={
-                        "status": UnitStatus.ARCHIVED,
-                        "dirty": False,
-                        "dirty_reason": None,
-                        "version": u.version + 1,
-                        "updated_at": utcnow(),
-                    }
+                _propose_archive(
+                    app,
+                    u,
+                    run_id,
+                    "cited passage no longer present after canonical document edit",
+                    0.8,
+                    rep,
+                    pending_targets,
                 )
-                chg = Change(
-                    run_id=run_id,
-                    op=Op.ARCHIVE,
-                    needs_review=True,
-                    unit=archived,
-                    target_ids=[u.id],
-                    target_versions={u.id: u.version},
-                    rationale="cited passage no longer present after canonical document edit",
-                    confidence=0.8,
-                )
-                app.index.save_change(chg)
-                rep.archive_proposals.append(chg)
-                pending_targets.add(u.id)
         if progress == 0:
             break
     return rep

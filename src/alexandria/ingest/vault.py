@@ -15,15 +15,19 @@ from ..config import SourceConfig
 from ..model import DocLink, LintIssue, RawDocument
 from ..security.acl import normalize
 from ..security.scrub import is_secret_file
+from ..text import parse_datetime, safe_resolve_under
 from .lint import (
     PathIndex,
     extract_wikilink_targets,
-    lint_vault,
+    lint_scanned_vault,
     place_in_vault,
     split_front_matter,
     strip_code,
     subject_of,
 )
+
+# Backward-compatible alias for tests importing `_as_datetime`.
+_as_datetime = parse_datetime
 
 _SKIP_DIRS = {
     ".git",
@@ -148,7 +152,9 @@ def scan_vault(
         return [], [], []
 
     git_dates = _git_last_commit_map(root)
+    root_resolved = root.resolve()
     all_rels: list[str] = []
+    mtimes: dict[str, float] = {}
     md_files: list[tuple[Path, str]] = []
 
     for dirpath, dirs, names in os.walk(root):
@@ -157,22 +163,34 @@ def scan_vault(
             if name.startswith(".") or is_secret_file(name):
                 continue
             path = Path(dirpath, name)
+            resolved = safe_resolve_under(path, root_resolved)
+            if resolved is None or is_secret_file(path) or is_secret_file(resolved):
+                continue
             rel = path.relative_to(root).as_posix()
             if _ignored(rel, src.ignore):
                 continue
+            try:
+                mtimes[rel] = resolved.stat().st_mtime
+            except OSError:
+                continue
             all_rels.append(rel)
             if path.suffix.lower() in {".md", ".markdown"}:
-                md_files.append((path, rel))
+                md_files.append((resolved, rel))
 
     path_index = PathIndex(all_rels)
     source_acl = normalize(src.acl)
     docs: list[RawDocument] = []
+    lint_docs: list[tuple[str, str, dict[str, Any]]] = []
     uri_to_doc_id: dict[str, str] = {}
     raw_texts: dict[str, tuple[str, str]] = {}  # rel -> (doc_id, body)
 
     for path, rel in md_files:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
         fm, body = split_front_matter(raw)
+        lint_docs.append((rel, raw, fm))
         # Deliberately strip any `acl` from front matter: a note may never widen its own access.
         safe_fm = {k: v for k, v in fm.items() if str(k).lower() != "acl"}
 
@@ -180,8 +198,7 @@ def scan_vault(
         bucket = bucket_opt or "other"
         subj = src.subject if src.subject_mode == "fixed" else subject_of(rel, src.subject)
 
-        stat = path.stat()
-        mtime = datetime.datetime.fromtimestamp(stat.st_mtime, tz=datetime.UTC)
+        mtime = datetime.datetime.fromtimestamp(mtimes[rel], tz=datetime.UTC)
         fm_date = _as_datetime(safe_fm.get("date") or safe_fm.get("updated"))
         git_dt = git_dates.get(rel)
 
@@ -290,15 +307,17 @@ def scan_vault(
                 )
             )
 
-    issues = lint_vault(
-        root,
+    issues = lint_scanned_vault(
+        lint_docs,
+        mtimes,
+        path_index,
+        root=root,
         source_name=src.name,
         profile=src.lint_profile,
         review_days=src.review_days,
         inbox_days=src.inbox_days,
         frozen=src.frozen,
         nested_projects=src.nested_projects,
-        ignore=src.ignore,
         today=today,
     )
     return docs, links, issues

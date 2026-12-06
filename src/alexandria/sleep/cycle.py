@@ -154,11 +154,8 @@ def run_sleep(
 
             if rehearsal:
                 say("rehearse: generating probes and checking retention")
-                new_units = [
-                    u
-                    for uid in touched_units
-                    if (u := app.index.get_unit(uid)) is not None and u.status == UnitStatus.ACTIVE
-                ]
+                fetched_touched = app.index.units_by_id(touched_units) if touched_units else {}
+                new_units = [u for u in fetched_touched.values() if u.status == UnitStatus.ACTIVE]
                 rep.probes_created = ensure_probes(app, new_units)
                 rep.rehearsal = rehearse(app, run_id, touched_units)
         except Exception as e:

@@ -9,6 +9,7 @@ import yaml
 
 from ..model import EVERYONE, DistillMode, RawDocument, TrustLevel, new_id, sha256, utcnow
 from ..security.acl import normalize
+from ..text import normalize_uri, validate_http_url
 from .wake import WakeReport, _ingest_document, _scrub_document
 
 if TYPE_CHECKING:
@@ -41,17 +42,19 @@ def save_drop(
     now = utcnow()
 
     norm_acl = normalize(acl or [EVERYONE])
-    if source_url and source_url.strip():
-        key = sha256(f"{source_url.strip()}\0{','.join(norm_acl)}")[:16]
+    clean_url = validate_http_url(source_url)
+    if clean_url:
+        canon_url = normalize_uri(clean_url)
+        key = sha256(f"{canon_url}\0{','.join(norm_acl)}")[:16]
     else:
         key = new_id("drop")
     rel_uri = f"drops/{key}.md"
-    doc_title = (title or "").strip() or (source_url.strip() if source_url else f"Drop {key}")
+    doc_title = (title or "").strip() or (clean_url if clean_url else f"Drop {key}")
     body_sha = sha256(text.strip())
 
     fm = {
         "title": doc_title,
-        "source_url": source_url.strip() if source_url else None,
+        "source_url": clean_url,
         "ingested_at": now.isoformat(),
         "sha256": body_sha,
         "trust": TrustLevel.EXTERNAL.value,

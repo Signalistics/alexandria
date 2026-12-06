@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from .model import Caller, ChangeStatus, SignalKind, SignalStatus, utcnow
 from .security.acl import visible
+from .serve.service import change_visible
 from .store.search import hybrid_search
 
 if TYPE_CHECKING:
@@ -18,12 +19,13 @@ def build_digest(app: App, caller: Caller, *, days: int = 7) -> dict[str, Any]:
     """Per-caller ACL-scoped digest of recent changes (questions reported as counts only)."""
     since = utcnow() - datetime.timedelta(days=max(1, days))
     recent = app.index.list_changes(status=ChangeStatus.APPLIED, since=since, limit=200)
-    visible_applied = [c for c in recent if c.unit is not None and visible(c.unit.acl, caller.groups)]
-    pending = [
-        c
-        for c in app.index.list_changes(status=ChangeStatus.PENDING, limit=200)
-        if c.unit is None or visible(c.unit.acl, caller.groups)
+    pending_raw = app.index.list_changes(status=ChangeStatus.PENDING, limit=200)
+    target_ids = {tid for c in (*recent, *pending_raw) for tid in c.target_ids}
+    units_cache = app.index.units_by_id(target_ids) if target_ids else {}
+    visible_applied = [
+        c for c in recent if c.unit is not None and change_visible(app, c, caller.groups, units_cache=units_cache)
     ]
+    pending = [c for c in pending_raw if change_visible(app, c, caller.groups, units_cache=units_cache)]
     open_gaps = [
         s
         for s in app.index.list_signals(kind=SignalKind.UNANSWERED, status=SignalStatus.OPEN)
@@ -53,7 +55,7 @@ def build_digest(app: App, caller: Caller, *, days: int = 7) -> dict[str, Any]:
 
 def find_experts(app: App, query: str, caller: Caller, *, k: int = 5) -> list[dict[str, Any]]:
     """Rank owners, verifiers, and authors of visible units/docs closest to `query`."""
-    hits = hybrid_search(app.index, app.vectors, app.embedder, query, caller.groups, k=12)
+    hits = hybrid_search(app.index, app.vectors, app.embedder, query, caller.groups, k=12, reranker=app.reranker)
     scores: collections.Counter[str] = collections.Counter()
     evidence: dict[str, set[str]] = collections.defaultdict(set)
 

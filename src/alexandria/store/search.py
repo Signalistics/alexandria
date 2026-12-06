@@ -125,12 +125,6 @@ def fts_queries(text: str) -> tuple[str | None, str | None]:
     return and_q, or_q
 
 
-def fts_query(text: str) -> str | None:
-    """Backward-compatible single FTS5 OR-query helper."""
-    _, or_q = fts_queries(text)
-    return or_q
-
-
 def fuzzy_fts_query(
     index: Index,
     layer: Literal["chunk", "unit"],
@@ -242,10 +236,10 @@ def _apply_reranker(
     query: str,
     hits: list[SearchHit],
     reranker: Reranker | None,
-) -> list[SearchHit]:
+) -> tuple[list[SearchHit], bool]:
     """Blend optional cross-encoder reranking between RRF fusion and final lifecycle multipliers."""
     if reranker is None or not getattr(reranker, "enabled", False) or len(hits) <= 1:
-        return hits
+        return hits, False
     cfg_top_n = getattr(getattr(reranker, "cfg", None), "top_n", 20)
     top_n = max(2, min(int(cfg_top_n), len(hits)))
     pool = hits[:top_n]
@@ -254,9 +248,9 @@ def _apply_reranker(
         ranked = reranker.rerank(query, docs, top_n=top_n)
     except StoreError as e:
         log.warning("reranker failed, falling back to RRF order: %s", e)
-        return hits
+        return hits, False
     if not ranked:
-        return hits
+        return hits, False
 
     score_by_idx = {idx: score for idx, score in ranked}
     raw_scores = list(score_by_idx.values())
@@ -277,7 +271,51 @@ def _apply_reranker(
         # Cross-encoder relevance leads decisively (weight 3.0 * [0..1]) while lifecycle still demotes dirty/history.
         blended_base = rrf_base + 3.0 * norm_score
         hit.score = blended_base * mult
-    return hits
+    return hits, True
+
+
+def _fuse_layer(
+    index: Index,
+    vectors: VectorStore,
+    layer: Literal["chunk", "unit"],
+    qv: Any,
+    groups: Sequence[str],
+    *,
+    pool: int,
+    min_similarity: float,
+    flt: SearchFilters,
+    words: Sequence[str],
+    and_match: str | None,
+    or_match: str | None,
+    vec_weight: float,
+    predicate: Callable[[Any], bool],
+) -> tuple[dict[str, float], dict[str, Any], dict[str, float]]:
+    fts_fn = index.chunk_fts_search if layer == "chunk" else index.unit_fts_search
+    fetch_fn = index.chunks_by_id if layer == "chunk" else index.units_by_id
+    vec_hits = vectors.search(layer, qv, groups, limit=pool, min_similarity=min_similarity, filters=flt)
+    sim_map = {h.id: h.similarity for h in vec_hits}
+    vec_ids = [h.id for h in vec_hits]
+    lex_and = fts_fn(and_match, pool, groups=groups, predicate=predicate) if and_match else []
+    lex_or = fts_fn(or_match, pool, groups=groups, predicate=predicate) if or_match else []
+    fuzzy_match = fuzzy_fts_query(index, layer, words, groups=groups, predicate=predicate)
+    lex_fuzzy = fts_fn(fuzzy_match, pool, groups=groups, predicate=predicate) if fuzzy_match else []
+    cand_ids = list(dict.fromkeys([*vec_ids, *lex_and, *lex_or, *lex_fuzzy]))
+    item_map = fetch_fn(cand_ids)
+
+    vis_vec = [
+        iid
+        for iid in vec_ids
+        if (item := item_map.get(iid)) is not None and visible(item.acl, groups) and predicate(item)
+    ]
+    vis_and = [iid for iid in lex_and if iid in item_map]
+    vis_or = [iid for iid in lex_or if iid in item_map]
+    vis_fuzzy = [iid for iid in lex_fuzzy if iid in item_map]
+    rankings: list[tuple[Sequence[str], float]] = [(vis_vec, vec_weight), (vis_or, 1.0)]
+    if vis_and:
+        rankings.append((vis_and, 2.0))
+    if vis_fuzzy:
+        rankings.append((vis_fuzzy, 0.5))
+    return _rrf_merge(rankings), item_map, sim_map
 
 
 def hybrid_search_with_diagnostics(
@@ -308,35 +346,21 @@ def hybrid_search_with_diagnostics(
     hits: list[SearchHit] = []
 
     if flt.layer in ("all", "docs"):
-        chunk_pred = lambda ch: chunk_matches_filters(ch, flt)  # noqa: E731
-        vec_hits = vectors.search("chunk", qv, groups, limit=pool, min_similarity=min_similarity, filters=flt)
-        sim_map = {h.id: h.similarity for h in vec_hits}
-        vec_ids = [h.id for h in vec_hits]
-        lex_and = index.chunk_fts_search(and_match, pool, groups=groups, predicate=chunk_pred) if and_match else []
-        lex_or = index.chunk_fts_search(or_match, pool, groups=groups, predicate=chunk_pred) if or_match else []
-        fuzzy_chunk_match = fuzzy_fts_query(index, "chunk", words, groups=groups, predicate=chunk_pred)
-        lex_fuzzy = (
-            index.chunk_fts_search(fuzzy_chunk_match, pool, groups=groups, predicate=chunk_pred)
-            if fuzzy_chunk_match
-            else []
+        fused, chunk_map, sim_map = _fuse_layer(
+            index,
+            vectors,
+            "chunk",
+            qv,
+            groups,
+            pool=pool,
+            min_similarity=min_similarity,
+            flt=flt,
+            words=words,
+            and_match=and_match,
+            or_match=or_match,
+            vec_weight=vec_weight,
+            predicate=lambda ch: chunk_matches_filters(ch, flt),
         )
-        cand_ids = list(dict.fromkeys([*vec_ids, *lex_and, *lex_or, *lex_fuzzy]))
-        chunk_map = index.chunks_by_id(cand_ids)
-
-        vis_vec = [
-            cid
-            for cid in vec_ids
-            if (c := chunk_map.get(cid)) is not None and visible(c.acl, groups) and chunk_matches_filters(c, flt)
-        ]
-        vis_and = [cid for cid in lex_and if cid in chunk_map]
-        vis_or = [cid for cid in lex_or if cid in chunk_map]
-        vis_fuzzy = [cid for cid in lex_fuzzy if cid in chunk_map]
-        rankings: list[tuple[Sequence[str], float]] = [(vis_vec, vec_weight), (vis_or, 1.0)]
-        if vis_and:
-            rankings.append((vis_and, 2.0))
-        if vis_fuzzy:
-            rankings.append((vis_fuzzy, 0.5))
-        fused = _rrf_merge(rankings)
         for cid, base_score in fused.items():
             ch = chunk_map[cid]
             hits.append(
@@ -365,35 +389,21 @@ def hybrid_search_with_diagnostics(
             )
 
     if flt.layer in ("all", "units", "briefs"):
-        unit_pred = lambda u: unit_matches_filters(u, flt)  # noqa: E731
-        vec_hits = vectors.search("unit", qv, groups, limit=pool, min_similarity=min_similarity, filters=flt)
-        sim_map = {h.id: h.similarity for h in vec_hits}
-        vec_ids = [h.id for h in vec_hits]
-        lex_and = index.unit_fts_search(and_match, pool, groups=groups, predicate=unit_pred) if and_match else []
-        lex_or = index.unit_fts_search(or_match, pool, groups=groups, predicate=unit_pred) if or_match else []
-        fuzzy_unit_match = fuzzy_fts_query(index, "unit", words, groups=groups, predicate=unit_pred)
-        lex_fuzzy = (
-            index.unit_fts_search(fuzzy_unit_match, pool, groups=groups, predicate=unit_pred)
-            if fuzzy_unit_match
-            else []
+        fused, unit_map, sim_map = _fuse_layer(
+            index,
+            vectors,
+            "unit",
+            qv,
+            groups,
+            pool=pool,
+            min_similarity=min_similarity,
+            flt=flt,
+            words=words,
+            and_match=and_match,
+            or_match=or_match,
+            vec_weight=vec_weight,
+            predicate=lambda u: unit_matches_filters(u, flt),
         )
-        cand_ids = list(dict.fromkeys([*vec_ids, *lex_and, *lex_or, *lex_fuzzy]))
-        unit_map = index.units_by_id(cand_ids)
-
-        vis_vec = [
-            uid
-            for uid in vec_ids
-            if (u := unit_map.get(uid)) is not None and visible(u.acl, groups) and unit_matches_filters(u, flt)
-        ]
-        vis_and = [uid for uid in lex_and if uid in unit_map]
-        vis_or = [uid for uid in lex_or if uid in unit_map]
-        vis_fuzzy = [uid for uid in lex_fuzzy if uid in unit_map]
-        rankings = [(vis_vec, vec_weight), (vis_or, 1.0)]
-        if vis_and:
-            rankings.append((vis_and, 2.0))
-        if vis_fuzzy:
-            rankings.append((vis_fuzzy, 0.5))
-        fused = _rrf_merge(rankings)
         for uid, base_score in fused.items():
             u = unit_map[uid]
             primary_uri = u.sources[0].uri if u.sources else None
@@ -423,8 +433,9 @@ def hybrid_search_with_diagnostics(
             )
 
     hits.sort(key=lambda h: (-h.score, -h.similarity, h.id))
-    hits = _apply_reranker(query, hits, reranker)
-    hits.sort(key=lambda h: (-h.score, -h.similarity, h.id))
+    hits, reranked = _apply_reranker(query, hits, reranker)
+    if reranked:
+        hits.sort(key=lambda h: (-h.score, -h.similarity, h.id))
 
     if max_chunks_per_doc > 0:
         deduped: list[SearchHit] = []

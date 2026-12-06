@@ -38,6 +38,20 @@ def _render_brief_body(out: BriefOut) -> str:
     return "\n\n".join(parts).strip()
 
 
+def _archive_brief(app: App, brief: KnowledgeUnit) -> None:
+    app.save_unit(
+        brief.model_copy(
+            update={
+                "status": UnitStatus.ARCHIVED,
+                "dirty": False,
+                "dirty_reason": None,
+                "version": brief.version + 1,
+                "updated_at": utcnow(),
+            }
+        )
+    )
+
+
 def refresh_briefs(app: App, subjects: set[str]) -> tuple[list[KnowledgeUnit], int]:
     """Rebuild subject overview briefs (`topic=''`) and per-topic briefs without mixing ACLs.
 
@@ -62,45 +76,29 @@ def refresh_briefs(app: App, subjects: set[str]) -> tuple[list[KnowledgeUnit], i
             for t in u.topics:
                 buckets[(t, acl_key)].append(u)
 
-        # Archive any existing active briefs whose topic/ACL bucket dropped to 0 active units.
+        # Fetch all existing briefs for this subject once (reused for archiving + version bump).
+        existing_briefs = {
+            b.id: b
+            for b in app.index.list_units(
+                subject=subject,
+                kinds=[UnitKind.BRIEF.value],
+                statuses=[UnitStatus.ACTIVE.value, UnitStatus.ARCHIVED.value, UnitStatus.SUPERSEDED.value],
+            )
+        }
         valid_ids = {brief_id(subject, topic, acl_key) for (topic, acl_key) in buckets}
-        for existing_brief in app.index.list_units(
-            subject=subject,
-            kinds=[UnitKind.BRIEF.value],
-            statuses=[UnitStatus.ACTIVE.value],
-        ):
-            if existing_brief.id not in valid_ids:
-                app.save_unit(
-                    existing_brief.model_copy(
-                        update={
-                            "status": UnitStatus.ARCHIVED,
-                            "dirty": False,
-                            "dirty_reason": None,
-                            "version": existing_brief.version + 1,
-                            "updated_at": utcnow(),
-                        }
-                    )
-                )
+        for existing_brief in existing_briefs.values():
+            if existing_brief.status == UnitStatus.ACTIVE and existing_brief.id not in valid_ids:
+                _archive_brief(app, existing_brief)
                 archived += 1
 
         for (topic, acl_key), units in sorted(buckets.items()):
             if len(written) >= cfg.max_briefs_per_run:
                 break
             bid = brief_id(subject, topic, acl_key)
-            existing = app.index.get_unit(bid)
+            existing = existing_briefs.get(bid)
             if len(units) < cfg.brief_min_units:
                 if existing is not None and existing.status == UnitStatus.ACTIVE:
-                    app.save_unit(
-                        existing.model_copy(
-                            update={
-                                "status": UnitStatus.ARCHIVED,
-                                "dirty": False,
-                                "dirty_reason": None,
-                                "version": existing.version + 1,
-                                "updated_at": utcnow(),
-                            }
-                        )
-                    )
+                    _archive_brief(app, existing)
                     archived += 1
                 continue
 
@@ -155,9 +153,11 @@ def promote(app: App) -> list[str]:
     cfg = app.cfg.context
     since = utcnow() - datetime.timedelta(days=cfg.window_days)
     demand = app.index.unit_demand(since)
+    ranked_ids = [uid for uid, _score in sorted(demand.items(), key=lambda kv: -kv[1])]
+    units = app.index.units_by_id(ranked_ids) if ranked_ids else {}
     chosen: list[str] = []
-    for uid, _score in sorted(demand.items(), key=lambda kv: -kv[1]):
-        u = app.index.get_unit(uid)
+    for uid in ranked_ids:
+        u = units.get(uid)
         if u is None or u.status != UnitStatus.ACTIVE or u.kind == UnitKind.BRIEF or u.dirty:
             continue
         chosen.append(uid)

@@ -13,6 +13,7 @@ import numpy as np
 from ..config import VectorStoreConfig
 from ..errors import ConfigError
 from ..model import ADMIN, EVERYONE, Chunk, KnowledgeUnit, UnitKind, UnitStatus
+from ..text import strip_invisible_and_marks
 from .embed import Vector
 from .index import Index
 
@@ -138,11 +139,12 @@ class SqliteVectorStore:
         self.index = index
 
     def upsert(self, points: Sequence[VectorPoint]) -> None:
-        for pt in points:
-            if pt.layer == "chunk":
-                self.index.update_chunk_embedding(pt.id, pt.vector)
-            else:
-                self.index.update_unit_embedding(pt.id, pt.vector)
+        chunk_pairs = [(pt.id, pt.vector) for pt in points if pt.layer == "chunk"]
+        unit_pairs = [(pt.id, pt.vector) for pt in points if pt.layer != "chunk"]
+        if chunk_pairs:
+            self.index.update_chunk_embeddings(chunk_pairs)
+        if unit_pairs:
+            self.index.update_unit_embeddings(unit_pairs)
 
     def delete(self, layer: Literal["chunk", "unit"], ids: Sequence[str]) -> None:
         return None
@@ -188,9 +190,15 @@ class SqliteVectorStore:
             return []
         ids = [item_id for item_id, _ in rows]
         scores = mat @ query_vector
+        n = len(scores)
+        if limit < n:
+            top_idx = np.argpartition(-scores, limit)[:limit]
+            order = top_idx[np.argsort(-scores[top_idx])]
+        else:
+            order = np.argsort(-scores)
         hits: list[VectorHit] = []
         best: float | None = None
-        for i in np.argsort(-scores):
+        for i in order:
             sim = float(scores[i])
             if best is None:
                 best = sim
@@ -250,15 +258,17 @@ class QdrantVectorStore:
             return
         dim = int(points[0].vector.shape[0])
         self._ensure_collection(dim)
-        batch = [
-            {
-                "id": _point_uuid(pt.layer, pt.id),
-                "vector": pt.vector.tolist(),
-                "payload": {"item_id": pt.id, "layer": pt.layer, **pt.payload},
-            }
-            for pt in points
-        ]
-        self.client.upsert(collection_name=self.collection, points=batch)
+        batch_size = 512
+        for start in range(0, len(points), batch_size):
+            batch = [
+                {
+                    "id": _point_uuid(pt.layer, pt.id),
+                    "vector": pt.vector.tolist(),
+                    "payload": {"item_id": pt.id, "layer": pt.layer, **pt.payload},
+                }
+                for pt in points[start : start + batch_size]
+            ]
+            self.client.upsert(collection_name=self.collection, points=batch)
 
     def delete(self, layer: Literal["chunk", "unit"], ids: Sequence[str]) -> None:
         if not ids or not self.client.collection_exists(self.collection):
@@ -290,7 +300,10 @@ class QdrantVectorStore:
         if not self.client.collection_exists(self.collection):
             return []
         flt = filters or SearchFilters()
-        held = sorted({g.strip() for g in groups if g and g.strip()} | {EVERYONE})
+        held = sorted(
+            {clean for g in groups if g and (clean := strip_invisible_and_marks(g, preserve_newlines=False).strip())}
+            | {EVERYONE}
+        )
         must: list[dict[str, Any]] = [{"key": "layer", "match": {"value": layer}}]
         must_not: list[dict[str, Any]] = []
 

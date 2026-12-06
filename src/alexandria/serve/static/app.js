@@ -72,20 +72,41 @@
   }
 
   function renderSafeMarkdown(raw) {
-    const safe = esc(raw || "");
-    const codeBlocks = [];
-    const withPlaceholders = safe.replace(/```([\s\S]*?)```/g, (_m, inner) => {
-      const idx = codeBlocks.length;
-      codeBlocks.push(`<pre class="code-box">${inner}</pre>`);
-      return `\u0000CODEBLOCK${idx}\u0000`;
-    });
-    const formatted = withPlaceholders
-      .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/^### (.+)$/gm, "<h4>$1</h4>")
-      .replace(/^## (.+)$/gm, "<h3>$1</h3>")
-      .replace(/^# (.+)$/gm, "<h2>$1</h2>");
-    return formatted.replace(/\u0000CODEBLOCK(\d+)\u0000/g, (_m, i) => codeBlocks[Number(i)] || "");
+    const lines = String(raw || "").replace(/\u0000/g, "").split(/\r?\n/);
+    const out = [];
+    let inCode = false;
+    let codeLines = [];
+    for (const line of lines) {
+      if (line.trimStart().startsWith("```")) {
+        if (inCode) {
+          out.push(`<pre class="code-box">${esc(codeLines.join("\n"))}</pre>`);
+          codeLines = [];
+          inCode = false;
+        } else {
+          inCode = true;
+        }
+        continue;
+      }
+      if (inCode) {
+        codeLines.push(line);
+        continue;
+      }
+      let safeLine = esc(line)
+        .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+      if (safeLine.startsWith("### ")) {
+        safeLine = `<h4>${safeLine.slice(4)}</h4>`;
+      } else if (safeLine.startsWith("## ")) {
+        safeLine = `<h3>${safeLine.slice(3)}</h3>`;
+      } else if (safeLine.startsWith("# ")) {
+        safeLine = `<h2>${safeLine.slice(2)}</h2>`;
+      }
+      out.push(safeLine);
+    }
+    if (inCode) {
+      out.push(`<pre class="code-box">${esc(codeLines.join("\n"))}</pre>`);
+    }
+    return out.join("\n");
   }
 
   function badgeHtml(label, cls = "") {
@@ -119,7 +140,12 @@
   }
 
   function isPersonalAcl(acl) {
-    return Array.isArray(acl) && acl.length > 0 && !acl.includes("everyone") && acl.some((g) => String(g).startsWith("user:"));
+    return (
+      Array.isArray(acl) &&
+      acl.length > 0 &&
+      !acl.includes("everyone") &&
+      acl.some((g) => String(g).startsWith("user:") || String(g).startsWith("key:"))
+    );
   }
 
   function onSignedIn() {

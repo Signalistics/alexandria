@@ -6,10 +6,10 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..model import Signal, SignalKind, TrustLevel
-from ..store.search import AbstentionReason, SearchFilters, SearchHit, hybrid_search, hybrid_search_with_diagnostics
+from ..store.search import AbstentionReason, SearchFilters, SearchHit, hybrid_search_with_diagnostics
 
 if TYPE_CHECKING:
     from ..app import App
@@ -38,6 +38,18 @@ class Citation:
     section: str | None = None
     stale: bool = False
     dirty: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n": self.n,
+            "kind": self.kind,
+            "id": self.id,
+            "title": self.title,
+            "uri": self.uri,
+            "doc_id": self.doc_id,
+            "stale": self.stale,
+            "dirty": self.dirty,
+        }
 
 
 @dataclass
@@ -91,7 +103,7 @@ def _format_block(n: int, hit: SearchHit) -> tuple[Citation, str]:
     return cite, f"{header}\n{body}"
 
 
-def gather_context(
+def _gather_context_with_reason(
     app: App,
     question: str,
     groups: Sequence[str],
@@ -101,30 +113,22 @@ def gather_context(
     k_briefs: int = 2,
     k_units: int = 5,
     k_docs: int = 5,
-) -> tuple[list[Citation], list[str]]:
-    """Gather context in priority order: clean briefs -> clean units -> canonical docs -> dirty fallback."""
-    briefs = hybrid_search(
+) -> tuple[list[Citation], list[str], AbstentionReason]:
+    """Gather context in two searches (Layer 2 units+briefs, Layer 1 docs) plus abstention reason."""
+    l2_hits, l2_reason = hybrid_search_with_diagnostics(
         app.index,
         app.vectors,
         app.embedder,
         question,
         groups,
-        k=k_briefs,
-        filters=SearchFilters(layer="briefs", subject=subject, include_history=include_history),
-        reranker=app.reranker,
-    )
-    units = hybrid_search(
-        app.index,
-        app.vectors,
-        app.embedder,
-        question,
-        groups,
-        k=k_units,
+        k=k_briefs + k_units + 4,
         filters=SearchFilters(layer="units", subject=subject, include_history=include_history),
         reranker=app.reranker,
     )
-    units = [u for u in units if u.kind != "brief"]
-    docs = hybrid_search(
+    briefs = [h for h in l2_hits if h.kind == "brief"][:k_briefs]
+    units = [h for h in l2_hits if h.kind != "brief"][:k_units]
+
+    docs, doc_reason = hybrid_search_with_diagnostics(
         app.index,
         app.vectors,
         app.embedder,
@@ -147,6 +151,35 @@ def gather_context(
         cite, block = _format_block(i, hit)
         citations.append(cite)
         blocks.append(block)
+    if citations:
+        return citations, blocks, None
+    if l2_reason == "below_floor" or doc_reason == "below_floor":
+        return [], [], "below_floor"
+    return [], [], l2_reason or doc_reason or "no_candidates"
+
+
+def gather_context(
+    app: App,
+    question: str,
+    groups: Sequence[str],
+    *,
+    subject: str | None = None,
+    include_history: bool = False,
+    k_briefs: int = 2,
+    k_units: int = 5,
+    k_docs: int = 5,
+) -> tuple[list[Citation], list[str]]:
+    """Gather context in priority order: clean briefs -> clean units -> canonical docs -> dirty fallback."""
+    citations, blocks, _ = _gather_context_with_reason(
+        app,
+        question,
+        groups,
+        subject=subject,
+        include_history=include_history,
+        k_briefs=k_briefs,
+        k_units=k_units,
+        k_docs=k_docs,
+    )
     return citations, blocks
 
 
@@ -161,7 +194,7 @@ def ask(
     log: bool = True,
 ) -> Answer:
     t0 = time.perf_counter()
-    items, blocks = gather_context(
+    items, blocks, abstention = _gather_context_with_reason(
         app,
         question,
         groups,
@@ -169,16 +202,6 @@ def ask(
         include_history=include_history,
     )
     if not items:
-        _, abstention = hybrid_search_with_diagnostics(
-            app.index,
-            app.vectors,
-            app.embedder,
-            question,
-            groups,
-            k=1,
-            filters=SearchFilters(subject=subject, include_history=include_history),
-            reranker=app.reranker,
-        )
         reason = abstention or "no_candidates"
         ans = Answer(
             question=question,

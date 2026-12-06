@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS documents(
 );
 CREATE INDEX IF NOT EXISTS documents_source ON documents(source);
 CREATE INDEX IF NOT EXISTS documents_subject ON documents(subject);
+CREATE INDEX IF NOT EXISTS documents_uri ON documents(uri);
 
 CREATE TABLE IF NOT EXISTS chunks(
   id TEXT PRIMARY KEY,
@@ -100,6 +102,7 @@ CREATE TABLE IF NOT EXISTS chunks(
 );
 CREATE INDEX IF NOT EXISTS chunks_doc ON chunks(doc_id);
 CREATE INDEX IF NOT EXISTS chunks_subject ON chunks(subject);
+CREATE INDEX IF NOT EXISTS chunks_pending ON chunks(consolidated, distill_mode);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
   doc_title, section, text, tokenize='porter unicode61'
 );
@@ -145,6 +148,7 @@ CREATE TABLE IF NOT EXISTS units(
 );
 CREATE INDEX IF NOT EXISTS units_status ON units(status);
 CREATE INDEX IF NOT EXISTS units_subject ON units(subject);
+CREATE INDEX IF NOT EXISTS units_status_dirty ON units(status, dirty);
 CREATE VIRTUAL TABLE IF NOT EXISTS units_fts USING fts5(
   title, body, subject, topics, tokenize='porter unicode61'
 );
@@ -293,6 +297,35 @@ def _parse_dt(val: str | None) -> datetime | None:
     return datetime.fromisoformat(val) if val else None
 
 
+def _in_chunks(items: Iterable[str], size: int = 500) -> Iterator[list[str]]:
+    unique = list(dict.fromkeys(items))
+    for i in range(0, len(unique), size):
+        yield unique[i : i + size]
+
+
+def _row_to_doc_link(r: sqlite3.Row) -> DocLink:
+    return DocLink(
+        source_doc_id=str(r["source_doc_id"]),
+        source_uri=str(r["source_uri"]),
+        target_raw=str(r["target_raw"]),
+        target_doc_id=r["target_doc_id"],
+        target_uri=r["target_uri"],
+        link_type=str(r["link_type"]),
+    )
+
+
+def _row_to_probe(r: sqlite3.Row) -> Probe:
+    return Probe(
+        id=str(r["id"]),
+        unit_id=str(r["unit_id"]),
+        unit_version=int(r["unit_version"]),
+        question=str(r["question"]),
+        answer=str(r["answer"]),
+        active=bool(r["active"]),
+        created_at=datetime.fromisoformat(r["created_at"]),
+    )
+
+
 class Index:
     """Thread-safe SQLite store for documents, chunks, links, lint, distilled units, and signals."""
 
@@ -344,6 +377,37 @@ class Index:
                 (source,),
             ).fetchall()
             return {str(r["id"]): str(r["content_hash"]) for r in rows}
+
+    def all_document_hashes(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT id, content_hash FROM documents WHERE deleted=0").fetchall()
+            return {str(r["id"]): str(r["content_hash"]) for r in rows}
+
+    def live_document_ids(self, doc_ids: Iterable[str]) -> set[str]:
+        found: set[str] = set()
+        with self._lock:
+            for batch in _in_chunks(doc_ids):
+                placeholders = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"SELECT id FROM documents WHERE deleted=0 AND id IN ({placeholders})",  # noqa: S608
+                    batch,
+                ).fetchall()
+                found.update(str(r["id"]) for r in rows)
+        return found
+
+    def document_acls(self, doc_ids: Iterable[str]) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        with self._lock:
+            for batch in _in_chunks(doc_ids):
+                placeholders = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    "SELECT id, acl FROM documents WHERE deleted=0 AND connector != 'traces' "  # noqa: S608
+                    f"AND id IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    out[str(r["id"])] = json.loads(r["acl"])
+        return out
 
     def upsert_document(self, doc: RawDocument) -> None:
         with self.tx() as conn:
@@ -398,23 +462,27 @@ class Index:
                 ),
             )
 
+    def _delete_doc_chunks_tx(self, conn: sqlite3.Connection, doc_id: str) -> list[str]:
+        rows = conn.execute(
+            "SELECT rowid, id, connector, doc_title, section, text FROM chunks WHERE doc_id=?",
+            (doc_id,),
+        ).fetchall()
+        chunk_ids = [str(r["id"]) for r in rows]
+        for r in rows:
+            conn.execute("DELETE FROM chunks_fts WHERE rowid=?", (r["rowid"],))
+            if str(r["connector"]) != "traces":
+                conn.execute(
+                    "INSERT INTO chunks_fts_raw(chunks_fts_raw, rowid, doc_title, section, text) "
+                    "VALUES('delete',?,?,?,?)",
+                    (r["rowid"], r["doc_title"], r["section"] or "", r["text"]),
+                )
+        conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
+        return chunk_ids
+
     def mark_document_deleted(self, doc_id: str) -> list[str]:
         """Mark a document deleted, remove its chunks/FTS rows, and return deleted chunk IDs."""
         with self.tx() as conn:
-            rows = conn.execute(
-                "SELECT rowid, id, connector, doc_title, section, text FROM chunks WHERE doc_id=?",
-                (doc_id,),
-            ).fetchall()
-            chunk_ids = [str(r["id"]) for r in rows]
-            for r in rows:
-                conn.execute("DELETE FROM chunks_fts WHERE rowid=?", (r["rowid"],))
-                if str(r["connector"]) != "traces":
-                    conn.execute(
-                        "INSERT INTO chunks_fts_raw(chunks_fts_raw, rowid, doc_title, section, text) "
-                        "VALUES('delete',?,?,?,?)",
-                        (r["rowid"], r["doc_title"], r["section"] or "", r["text"]),
-                    )
-            conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
+            chunk_ids = self._delete_doc_chunks_tx(conn, doc_id)
             conn.execute("DELETE FROM doc_links WHERE source_doc_id=?", (doc_id,))
             conn.execute("UPDATE documents SET deleted=1 WHERE id=?", (doc_id,))
             return chunk_ids
@@ -427,20 +495,7 @@ class Index:
     ) -> list[str]:
         """Replace all chunks for `doc_id` atomically and return previously stored chunk IDs."""
         with self.tx() as conn:
-            old_rows = conn.execute(
-                "SELECT rowid, id, connector, doc_title, section, text FROM chunks WHERE doc_id=?",
-                (doc_id,),
-            ).fetchall()
-            old_ids = [str(r["id"]) for r in old_rows]
-            for r in old_rows:
-                conn.execute("DELETE FROM chunks_fts WHERE rowid=?", (r["rowid"],))
-                if str(r["connector"]) != "traces":
-                    conn.execute(
-                        "INSERT INTO chunks_fts_raw(chunks_fts_raw, rowid, doc_title, section, text) "
-                        "VALUES('delete',?,?,?,?)",
-                        (r["rowid"], r["doc_title"], r["section"] or "", r["text"]),
-                    )
-            conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
+            old_ids = self._delete_doc_chunks_tx(conn, doc_id)
             for ch, vec in zip(chunks, embeddings, strict=True):
                 cur = conn.execute(
                     """
@@ -493,6 +548,15 @@ class Index:
         with self.tx() as conn:
             conn.execute("UPDATE chunks SET embedding=? WHERE id=?", (_vec_to_blob(vec), chunk_id))
 
+    def update_chunk_embeddings(self, pairs: Sequence[tuple[str, Vector]]) -> None:
+        if not pairs:
+            return
+        with self.tx() as conn:
+            conn.executemany(
+                "UPDATE chunks SET embedding=? WHERE id=?",
+                [(_vec_to_blob(vec), cid) for cid, vec in pairs],
+            )
+
     def get_document(self, doc_id: str, *, include_traces: bool = False) -> RawDocument | None:
         sql = "SELECT * FROM documents WHERE id=? AND deleted=0"
         if not include_traces:
@@ -514,6 +578,91 @@ class Index:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM chunks WHERE doc_id=? ORDER BY ord", (doc_id,)).fetchall()
             return [self._row_to_chunk(r) for r in rows]
+
+    def list_document_summaries(
+        self,
+        *,
+        source: str | None = None,
+        subject: str | None = None,
+        bucket: str | None = None,
+        include_traces: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Lightweight metadata-only document listing omitting full document text and front_matter."""
+        sql = (
+            "SELECT id, source, connector, uri, title, subject, topic, bucket, doc_kind, "
+            "doc_status, superseded_by, contested, author, effective_date, acl, trust, distill_mode "
+            "FROM documents WHERE deleted=0"
+        )
+        params: list[Any] = []
+        if not include_traces:
+            sql += " AND connector != 'traces'"
+        if source:
+            sql += " AND source=?"
+            params.append(source)
+        if subject:
+            sql += " AND subject=?"
+            params.append(subject)
+        if bucket:
+            sql += " AND bucket=?"
+            params.append(bucket)
+        sql += " ORDER BY subject, uri"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "source": str(r["source"]),
+                "connector": str(r["connector"]),
+                "uri": str(r["uri"]),
+                "title": str(r["title"]),
+                "subject": str(r["subject"]),
+                "topic": r["topic"],
+                "bucket": str(r["bucket"]),
+                "doc_kind": r["doc_kind"],
+                "doc_status": r["doc_status"],
+                "superseded_by": r["superseded_by"],
+                "contested": bool(r["contested"]),
+                "author": r["author"],
+                "effective_date": r["effective_date"],
+                "acl": json.loads(r["acl"]),
+                "trust": str(r["trust"]),
+                "distill_mode": str(r["distill_mode"]),
+            }
+            for r in rows
+        ]
+
+    def list_unit_summaries(
+        self,
+        *,
+        subject: str | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Lightweight unit metadata rows for subject summaries without parsing full JSON blobs."""
+        sql = "SELECT id, kind, title, subject, topics, status, dirty, acl, updated_at FROM units WHERE 1=1"
+        params: list[Any] = []
+        if subject:
+            sql += " AND subject=?"
+            params.append(subject)
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            sql += f" AND status IN ({placeholders})"
+            params.extend(statuses)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [
+            {
+                "id": str(r["id"]),
+                "kind": str(r["kind"]),
+                "title": str(r["title"]),
+                "subject": str(r["subject"]),
+                "topics": json.loads(r["topics"]),
+                "status": str(r["status"]),
+                "dirty": bool(r["dirty"]),
+                "acl": json.loads(r["acl"]),
+                "updated_at": str(r["updated_at"]),
+            }
+            for r in rows
+        ]
 
     def list_documents(
         self,
@@ -599,16 +748,18 @@ class Index:
             rows = self._conn.execute("SELECT * FROM chunks ORDER BY doc_id, ord").fetchall()
             return [self._row_to_chunk(r) for r in rows]
 
-    def chunks_by_id(self, ids: Sequence[str]) -> dict[str, Chunk]:
-        if not ids:
-            return {}
-        placeholders = ",".join("?" for _ in ids)
+    def chunks_by_id(self, ids: Iterable[str]) -> dict[str, Chunk]:
+        out: dict[str, Chunk] = {}
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM chunks WHERE id IN ({placeholders})",  # noqa: S608
-                list(ids),
-            ).fetchall()
-            return {str(r["id"]): self._row_to_chunk(r) for r in rows}
+            for batch in _in_chunks(ids):
+                placeholders = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"SELECT * FROM chunks WHERE id IN ({placeholders})",  # noqa: S608
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    out[str(r["id"])] = self._row_to_chunk(r)
+        return out
 
     def chunk_fts_search(
         self,
@@ -640,18 +791,6 @@ class Index:
                     break
             return out
 
-    def chunk_vector_rows(self) -> list[tuple[Chunk, Vector]]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM chunks WHERE embedding IS NOT NULL AND connector != 'traces'"
-            ).fetchall()
-        out: list[tuple[Chunk, Vector]] = []
-        for r in rows:
-            v = _blob_to_vec(r["embedding"])
-            if v is not None:
-                out.append((self._row_to_chunk(r), v))
-        return out
-
     def chunk_vector_candidates(
         self,
         groups: Sequence[str],
@@ -680,10 +819,15 @@ class Index:
             params.append(bucket)
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
+        acl_vis: dict[str, bool] = {}
         out: list[tuple[str, Vector]] = []
         for r in rows:
-            acl = json.loads(r["acl"])
-            if not visible(acl, groups):
+            acl_str = str(r["acl"])
+            ok = acl_vis.get(acl_str)
+            if ok is None:
+                ok = visible(json.loads(acl_str), groups)
+                acl_vis[acl_str] = ok
+            if not ok:
                 continue
             v = _blob_to_vec(r["embedding"])
             if v is not None:
@@ -718,17 +862,9 @@ class Index:
         with self._lock:
             out_rows = self._conn.execute("SELECT * FROM doc_links WHERE source_doc_id=?", (doc_id,)).fetchall()
             in_rows = self._conn.execute("SELECT * FROM doc_links WHERE target_doc_id=?", (doc_id,)).fetchall()
-        to_link = lambda r: DocLink(  # noqa: E731
-            source_doc_id=str(r["source_doc_id"]),
-            source_uri=str(r["source_uri"]),
-            target_raw=str(r["target_raw"]),
-            target_doc_id=r["target_doc_id"],
-            target_uri=r["target_uri"],
-            link_type=str(r["link_type"]),
-        )
         return {
-            "outbound": [to_link(r) for r in out_rows],
-            "inbound": [to_link(r) for r in in_rows],
+            "outbound": [_row_to_doc_link(r) for r in out_rows],
+            "inbound": [_row_to_doc_link(r) for r in in_rows],
         }
 
     def replace_lint_issues(self, source: str, issues: Sequence[LintIssue]) -> None:
@@ -827,6 +963,15 @@ class Index:
         with self.tx() as conn:
             conn.execute("UPDATE units SET embedding=? WHERE id=?", (_vec_to_blob(vec), unit_id))
 
+    def update_unit_embeddings(self, pairs: Sequence[tuple[str, Vector]]) -> None:
+        if not pairs:
+            return
+        with self.tx() as conn:
+            conn.executemany(
+                "UPDATE units SET embedding=? WHERE id=?",
+                [(_vec_to_blob(vec), uid) for uid, vec in pairs],
+            )
+
     def delete_unit(self, unit_id: str) -> None:
         with self.tx() as conn:
             row = conn.execute("SELECT rowid FROM units WHERE id=?", (unit_id,)).fetchone()
@@ -847,20 +992,19 @@ class Index:
             u.dirty = bool(row["dirty"])
             return u
 
-    def units_by_id(self, ids: Sequence[str]) -> dict[str, KnowledgeUnit]:
-        if not ids:
-            return {}
-        placeholders = ",".join("?" for _ in ids)
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT id, data, dirty FROM units WHERE id IN ({placeholders})",  # noqa: S608
-                list(ids),
-            ).fetchall()
+    def units_by_id(self, ids: Iterable[str]) -> dict[str, KnowledgeUnit]:
         out: dict[str, KnowledgeUnit] = {}
-        for r in rows:
-            u = KnowledgeUnit.model_validate_json(r["data"])
-            u.dirty = bool(r["dirty"])
-            out[str(r["id"])] = u
+        with self._lock:
+            for batch in _in_chunks(ids):
+                placeholders = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"SELECT id, data, dirty FROM units WHERE id IN ({placeholders})",  # noqa: S608
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    u = KnowledgeUnit.model_validate_json(r["data"])
+                    u.dirty = bool(r["dirty"])
+                    out[str(r["id"])] = u
         return out
 
     def list_units(
@@ -901,24 +1045,6 @@ class Index:
         ids = [str(r["unit_id"]) for r in rows]
         return list(self.units_by_id(ids).values())
 
-    def dependent_unit_ids(self, unit_ids: Sequence[str]) -> list[str]:
-        """Direct Layer 2 dependents of `unit_ids` via `unit_dependencies` or brief citations."""
-        if not unit_ids:
-            return []
-        unique = list(dict.fromkeys(unit_ids))
-        placeholders = ",".join("?" for _ in unique)
-        brief_keys = [f"unit:{uid}" for uid in unique]
-        with self._lock:
-            dep_rows = self._conn.execute(
-                f"SELECT DISTINCT unit_id FROM unit_dependencies WHERE depends_on_id IN ({placeholders})",  # noqa: S608
-                unique,
-            ).fetchall()
-            brief_rows = self._conn.execute(
-                f"SELECT DISTINCT unit_id FROM unit_citations WHERE doc_id IN ({placeholders})",  # noqa: S608
-                brief_keys,
-            ).fetchall()
-        return sorted({str(r["unit_id"]) for r in dep_rows} | {str(r["unit_id"]) for r in brief_rows})
-
     def mark_units_dirty_cascade(
         self,
         seed_unit_ids: Sequence[str],
@@ -933,21 +1059,27 @@ class Index:
         seed_set = set(seed_unit_ids)
         with self.tx() as conn:
             visited: set[str] = set(seed_unit_ids)
-            queue: list[str] = list(dict.fromkeys(seed_unit_ids))
+            queue: collections.deque[str] = collections.deque(dict.fromkeys(seed_unit_ids))
             to_mark: dict[str, str | None] = {uid: reason for uid in seed_unit_ids} if include_seeds else {}
 
             while queue and len(visited) < max_nodes:
-                cur_id = queue.pop(0)
+                frontier: list[str] = []
+                while queue and len(frontier) < 250:
+                    frontier.append(queue.popleft())
+                placeholders = ",".join("?" for _ in frontier)
+                brief_keys = [f"unit:{uid}" for uid in frontier]
                 dep_rows = conn.execute(
-                    "SELECT DISTINCT unit_id FROM unit_dependencies WHERE depends_on_id=?",
-                    (cur_id,),
+                    f"SELECT depends_on_id, unit_id FROM unit_dependencies WHERE depends_on_id IN ({placeholders})",  # noqa: S608
+                    frontier,
                 ).fetchall()
                 brief_rows = conn.execute(
-                    "SELECT DISTINCT unit_id FROM unit_citations WHERE doc_id=?",
-                    (f"unit:{cur_id}",),
+                    f"SELECT doc_id, unit_id FROM unit_citations WHERE doc_id IN ({placeholders})",  # noqa: S608
+                    brief_keys,
                 ).fetchall()
-                next_ids = [str(r["unit_id"]) for r in dep_rows] + [str(r["unit_id"]) for r in brief_rows]
-                for nid in next_ids:
+                edges: list[tuple[str, str]] = [(str(r["depends_on_id"]), str(r["unit_id"])) for r in dep_rows] + [
+                    (str(r["doc_id"])[5:], str(r["unit_id"])) for r in brief_rows
+                ]
+                for cur_id, nid in edges:
                     if nid in visited:
                         continue
                     visited.add(nid)
@@ -1051,31 +1183,6 @@ class Index:
                     ).fetchall()
         return [str(r["term"]) for r in rows]
 
-    def has_unrestricted_fts_match(self, layer: str, match_expr: str) -> bool:
-        """Return True iff ANY non-trace/non-draft item matches `match_expr` ignoring ACL (no content leaked)."""
-        with self._lock:
-            if layer == "chunk":
-                row = self._conn.execute(
-                    """
-                    SELECT 1 FROM chunks_fts f
-                    JOIN chunks c ON c.rowid = f.rowid
-                    WHERE chunks_fts MATCH ? AND c.connector != 'traces'
-                    LIMIT 1
-                    """,
-                    (match_expr,),
-                ).fetchone()
-            else:
-                row = self._conn.execute(
-                    """
-                    SELECT 1 FROM units_fts f
-                    JOIN units u ON u.rowid = f.rowid
-                    WHERE units_fts MATCH ? AND u.status != 'draft'
-                    LIMIT 1
-                    """,
-                    (match_expr,),
-                ).fetchone()
-        return row is not None
-
     def unit_fts_search(
         self,
         match_expr: str,
@@ -1132,30 +1239,21 @@ class Index:
             params.append(kind)
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
+        acl_vis: dict[str, bool] = {}
         out: list[tuple[str, Vector]] = []
         for r in rows:
-            acl = json.loads(r["acl"])
-            if not visible(acl, groups):
+            acl_str = str(r["acl"])
+            ok = acl_vis.get(acl_str)
+            if ok is None:
+                ok = visible(json.loads(acl_str), groups)
+                acl_vis[acl_str] = ok
+            if not ok:
                 continue
             if topic and topic not in json.loads(r["topics"]):
                 continue
             v = _blob_to_vec(r["embedding"])
             if v is not None:
                 out.append((str(r["id"]), v))
-        return out
-
-    def unit_vector_rows(self) -> list[tuple[KnowledgeUnit, Vector]]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT data, dirty, embedding FROM units WHERE embedding IS NOT NULL AND status != 'draft'"
-            ).fetchall()
-        out: list[tuple[KnowledgeUnit, Vector]] = []
-        for r in rows:
-            v = _blob_to_vec(r["embedding"])
-            if v is not None:
-                u = KnowledgeUnit.model_validate_json(r["data"])
-                u.dirty = bool(r["dirty"])
-                out.append((u, v))
         return out
 
     # -- signals, API keys, LLM cache & logs --------------------------------------------------
@@ -1216,7 +1314,7 @@ class Index:
             return None
         role = Role(row["role"])
         name = str(row["name"])
-        groups = normalize_caller_groups(json.loads(row["groups"]), role, name=name)
+        groups = normalize_caller_groups(json.loads(row["groups"]), role, name=name, personal_prefix="key")
         return Caller(name=name, groups=groups, role=role)
 
     def list_api_keys(self) -> list[dict[str, Any]]:
@@ -1362,12 +1460,23 @@ class Index:
     def mark_chunks_consolidated(self, chunk_ids: Sequence[str]) -> None:
         if not chunk_ids:
             return
-        placeholders = ",".join("?" for _ in chunk_ids)
         with self.tx() as conn:
-            conn.execute(
-                f"UPDATE chunks SET consolidated=1 WHERE id IN ({placeholders})",  # noqa: S608
-                list(chunk_ids),
-            )
+            for batch in _in_chunks(chunk_ids):
+                placeholders = ",".join("?" for _ in batch)
+                conn.execute(
+                    f"UPDATE chunks SET consolidated=1 WHERE id IN ({placeholders})",  # noqa: S608
+                    batch,
+                )
+
+    def has_dirty_units(self) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM units WHERE dirty=1 AND status='active' LIMIT 1").fetchone()
+            return row is not None
+
+    def count_actionable_flags(self) -> int:
+        with self._lock:
+            rows = self._conn.execute("SELECT data FROM signals WHERE kind='flag' AND status='open'").fetchall()
+        return sum(1 for r in rows if (json.loads(r["data"]).get("suggested_update") or "").strip())
 
     def dirty_units(self) -> list[KnowledgeUnit]:
         with self._lock:
@@ -1459,19 +1568,8 @@ class Index:
             )
 
     def last_sleep_run(self) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT id, started_at, finished_at, status, stats FROM sleep_runs ORDER BY started_at DESC LIMIT 1"
-            ).fetchone()
-        if not row:
-            return None
-        return {
-            "id": str(row["id"]),
-            "started_at": str(row["started_at"]),
-            "finished_at": row["finished_at"],
-            "status": str(row["status"]),
-            "stats": json.loads(row["stats"]),
-        }
+        runs = self.recent_sleep_runs(limit=1)
+        return runs[0] if runs else None
 
     def add_probe(self, probe: Probe) -> None:
         with self.tx() as conn:
@@ -1494,33 +1592,12 @@ class Index:
                 "SELECT * FROM probes WHERE unit_id=? AND active=1 ORDER BY created_at DESC LIMIT 1",
                 (unit_id,),
             ).fetchone()
-        if not row:
-            return None
-        return Probe(
-            id=str(row["id"]),
-            unit_id=str(row["unit_id"]),
-            unit_version=int(row["unit_version"]),
-            question=str(row["question"]),
-            answer=str(row["answer"]),
-            active=bool(row["active"]),
-            created_at=datetime.fromisoformat(row["created_at"]),
-        )
+        return _row_to_probe(row) if row else None
 
     def active_probes(self) -> list[Probe]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM probes WHERE active=1").fetchall()
-        return [
-            Probe(
-                id=str(r["id"]),
-                unit_id=str(r["unit_id"]),
-                unit_version=int(r["unit_version"]),
-                question=str(r["question"]),
-                answer=str(r["answer"]),
-                active=True,
-                created_at=datetime.fromisoformat(r["created_at"]),
-            )
-            for r in rows
-        ]
+        return [_row_to_probe(r) for r in rows]
 
     def deactivate_probes(self, unit_id: str) -> None:
         with self.tx() as conn:
@@ -1559,67 +1636,74 @@ class Index:
             ).fetchall()
             return {str(r["unit_id"]): int(r["n"]) for r in rows}
 
-    def all_subjects(self) -> list[str]:
+    def all_subjects(self, *, groups: Sequence[str] | None = None) -> list[str]:
+        if groups is None:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT subject FROM documents WHERE deleted=0 AND connector != 'traces' "
+                    "UNION SELECT DISTINCT subject FROM units WHERE status='active' ORDER BY 1"
+                ).fetchall()
+                return [str(r[0]) for r in rows]
+        seen: set[str] = set()
+        acl_vis: dict[str, bool] = {}
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT subject FROM documents WHERE deleted=0 AND connector != 'traces' "
-                "UNION SELECT DISTINCT subject FROM units WHERE status='active' ORDER BY 1"
+            doc_rows = self._conn.execute(
+                "SELECT DISTINCT subject, acl FROM documents WHERE deleted=0 AND connector != 'traces'"
             ).fetchall()
-            return [str(r[0]) for r in rows]
+            unit_rows = self._conn.execute("SELECT DISTINCT subject, acl FROM units WHERE status='active'").fetchall()
+        for r in (*doc_rows, *unit_rows):
+            acl_str = str(r["acl"])
+            ok = acl_vis.get(acl_str)
+            if ok is None:
+                ok = visible(json.loads(acl_str), groups)
+                acl_vis[acl_str] = ok
+            if ok:
+                seen.add(str(r["subject"]))
+        return sorted(seen)
 
-    def topics_by_subject(self) -> dict[str, list[str]]:
+    def topics_by_subject(self, *, groups: Sequence[str] | None = None) -> dict[str, list[str]]:
         out: dict[str, set[str]] = {}
+        acl_vis: dict[str, bool] = {}
+
+        def _vis(acl_str: str) -> bool:
+            if groups is None:
+                return True
+            ok = acl_vis.get(acl_str)
+            if ok is None:
+                ok = visible(json.loads(acl_str), groups)
+                acl_vis[acl_str] = ok
+            return ok
+
         with self._lock:
             for r in self._conn.execute(
-                "SELECT subject, topic FROM documents WHERE deleted=0 AND topic IS NOT NULL"
+                "SELECT subject, topic, acl FROM documents "
+                "WHERE deleted=0 AND connector != 'traces' AND topic IS NOT NULL"
             ).fetchall():
-                out.setdefault(str(r["subject"]), set()).add(str(r["topic"]))
-            for r in self._conn.execute("SELECT subject, topics FROM units WHERE status='active'").fetchall():
-                for t in json.loads(r["topics"]):
-                    out.setdefault(str(r["subject"]), set()).add(str(t))
+                if _vis(str(r["acl"])):
+                    out.setdefault(str(r["subject"]), set()).add(str(r["topic"]))
+            for r in self._conn.execute("SELECT subject, topics, acl FROM units WHERE status='active'").fetchall():
+                if _vis(str(r["acl"])):
+                    for t in json.loads(r["topics"]):
+                        out.setdefault(str(r["subject"]), set()).add(str(t))
         return {k: sorted(v) for k, v in sorted(out.items())}
 
     def doc_links_between(self, doc_ids: Sequence[str]) -> list[DocLink]:
         """Return all resolved doc_links whose source AND target are both in `doc_ids`."""
-        if not doc_ids:
+        id_set = set(doc_ids)
+        if not id_set:
             return []
-        unique = list(dict.fromkeys(doc_ids))
-        placeholders = ",".join("?" for _ in unique)
+        links: list[DocLink] = []
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM doc_links WHERE source_doc_id IN ({placeholders}) "  # noqa: S608
-                f"AND target_doc_id IN ({placeholders})",
-                [*unique, *unique],
-            ).fetchall()
-        return [
-            DocLink(
-                source_doc_id=str(r["source_doc_id"]),
-                source_uri=str(r["source_uri"]),
-                target_raw=str(r["target_raw"]),
-                target_doc_id=r["target_doc_id"],
-                target_uri=r["target_uri"],
-                link_type=str(r["link_type"]),
-            )
-            for r in rows
-        ]
-
-    def all_doc_links(self, *, limit: int = 2000) -> list[DocLink]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM doc_links WHERE target_doc_id IS NOT NULL LIMIT ?",
-                (limit,),
-            ).fetchall()
-        return [
-            DocLink(
-                source_doc_id=str(r["source_doc_id"]),
-                source_uri=str(r["source_uri"]),
-                target_raw=str(r["target_raw"]),
-                target_doc_id=r["target_doc_id"],
-                target_uri=r["target_uri"],
-                link_type=str(r["link_type"]),
-            )
-            for r in rows
-        ]
+            for batch in _in_chunks(id_set):
+                placeholders = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"SELECT * FROM doc_links WHERE source_doc_id IN ({placeholders}) AND target_doc_id IS NOT NULL",  # noqa: S608
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    if r["target_doc_id"] in id_set:
+                        links.append(_row_to_doc_link(r))
+        return links
 
     def recent_sleep_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
@@ -1698,11 +1782,6 @@ class Index:
                 for r in callers
             ],
         }
-
-    def document_exists(self, doc_id: str) -> bool:
-        with self._lock:
-            row = self._conn.execute("SELECT 1 FROM documents WHERE id=? AND deleted=0", (doc_id,)).fetchone()
-            return row is not None
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

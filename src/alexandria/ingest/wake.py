@@ -1,4 +1,4 @@
-"""Wake pipeline: incremental, zero-LLM sync, secret scrub, chunk, embed, links, lint, dirty propagation."""
+"""Wake pipeline: incremental, zero-LLM sync, secret scrub, batched chunk/embed, links, lint, dirty propagation."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ from .vault import scan_vault
 if TYPE_CHECKING:
     from ..app import App
 
+_EMBED_BATCH_CHUNKS = 256
+
 
 @dataclass
 class WakeReport:
@@ -37,28 +39,38 @@ class WakeReport:
 
 
 def _scrub_document(doc: RawDocument) -> tuple[RawDocument, int]:
-    """Scrub secrets from text, title, and front matter before hashing, chunking, or storing."""
+    """Scrub secrets out of text, title, front matter, and metadata BEFORE hashing/chunking/storing."""
     clean_text, n_text = scrub(doc.text)
     clean_title, n_title = scrub(doc.title)
     clean_fm, n_fm = scrub_mapping(doc.front_matter)
-    total = n_text + n_title + n_fm
+    clean_meta, n_meta = scrub_mapping(doc.metadata)
+    total = n_text + n_title + n_fm + n_meta
     if total == 0:
         return doc, 0
     return (
-        doc.model_copy(update={"text": clean_text, "title": clean_title, "front_matter": clean_fm}),
+        doc.model_copy(
+            update={
+                "text": clean_text,
+                "title": clean_title,
+                "front_matter": clean_fm,
+                "metadata": clean_meta,
+            }
+        ),
         total,
     )
 
 
-def _ingest_document(app: App, clean_doc: RawDocument, report: WakeReport) -> None:
+def _build_chunks_for_doc(app: App, clean_doc: RawDocument, report: WakeReport) -> list[Chunk]:
+    """Chunk one scrubbed document and run prompt-injection detection across title, author, and body."""
     raw_chunks = chunk_markdown(
         clean_doc.text,
         size=app.cfg.chunking.size,
         overlap=app.cfg.chunking.overlap,
     )
+    meta_suspicious = suspicious(f"{clean_doc.title}\n{clean_doc.author or ''}")
     chunks: list[Chunk] = []
     for ord_idx, (chunk_text, section) in enumerate(raw_chunks):
-        is_suspicious = suspicious(chunk_text)
+        is_suspicious = meta_suspicious or suspicious(chunk_text)
         if is_suspicious:
             report.injections_flagged += 1
         cid = "ch_" + sha256(f"{clean_doc.id}\0{ord_idx}\0{chunk_text}")[:16]
@@ -87,32 +99,61 @@ def _ingest_document(app: App, clean_doc: RawDocument, report: WakeReport) -> No
                 quarantine=is_suspicious,
             )
         )
+    return chunks
 
-    if not chunks:
-        vecs = []
-    elif clean_doc.connector == "traces":
-        # Raw traces are permanently excluded from search; skip unnecessary neural embedding work.
-        vecs = [np.zeros(app.embedder.dimensions, dtype=np.float32) for _ in chunks]
-    else:
-        vecs = app.embedder.embed([c.text for c in chunks])
+
+def _commit_doc_batch(app: App, batch: list[tuple[RawDocument, list[Chunk]]], report: WakeReport) -> None:
+    """Embed non-trace chunks in one batched pass, upsert external vectors, and persist to SQLite."""
+    if not batch:
+        return
+    non_trace_texts: list[str] = []
+    for doc, chunks in batch:
+        if doc.connector != "traces":
+            non_trace_texts.extend(c.text for c in chunks)
+
+    embedded_all = app.embedder.embed(non_trace_texts) if non_trace_texts else []
+    offset = 0
+    zero_vec = np.zeros(app.embedder.dimensions, dtype=np.float32)
+
+    external_upserts: list[VectorPoint] = []
+    per_doc_vecs: list[tuple[RawDocument, list[Chunk], list[np.ndarray]]] = []
+    for doc, chunks in batch:
+        if not chunks:
+            vecs: list[np.ndarray] = []
+        elif doc.connector == "traces":
+            vecs = [zero_vec for _ in chunks]
+        else:
+            vecs = embedded_all[offset : offset + len(chunks)]
+            offset += len(chunks)
+            if app.cfg.vector_store.backend != "sqlite":
+                external_upserts.extend(
+                    VectorPoint(id=c.id, layer="chunk", vector=v, payload=chunk_payload(c))
+                    for c, v in zip(chunks, vecs, strict=True)
+                )
+        per_doc_vecs.append((doc, chunks, vecs))
 
     # Upsert external vectors BEFORE advancing documents.content_hash in SQLite so transient
     # vector-store errors never leave a document marked up-to-date while missing its vectors.
-    if chunks and clean_doc.connector != "traces" and app.cfg.vector_store.backend != "sqlite":
-        app.vectors.upsert(
-            [
-                VectorPoint(id=c.id, layer="chunk", vector=v, payload=chunk_payload(c))
-                for c, v in zip(chunks, vecs, strict=True)
-            ]
-        )
+    if external_upserts:
+        app.vectors.upsert(external_upserts)
 
-    old_chunk_ids = app.index.replace_doc_chunks(clean_doc.id, chunks, vecs)
-    new_chunk_ids = {c.id for c in chunks}
-    removed_ids = [cid for cid in old_chunk_ids if cid not in new_chunk_ids]
-    if removed_ids and app.cfg.vector_store.backend != "sqlite":
-        app.vectors.delete("chunk", removed_ids)
-    app.index.upsert_document(clean_doc)
-    report.chunks_written += len(chunks)
+    removed_external: list[str] = []
+    for doc, chunks, vecs in per_doc_vecs:
+        old_chunk_ids = app.index.replace_doc_chunks(doc.id, chunks, vecs)
+        if doc.connector != "traces" and app.cfg.vector_store.backend != "sqlite":
+            new_ids = {c.id for c in chunks}
+            removed_external.extend(cid for cid in old_chunk_ids if cid not in new_ids)
+        app.index.upsert_document(doc)
+        report.chunks_written += len(chunks)
+
+    if removed_external:
+        app.vectors.delete("chunk", removed_external)
+
+
+def _ingest_document(app: App, clean_doc: RawDocument, report: WakeReport) -> None:
+    """Ingest a single already-scrubbed document (used by drops & claude-mem import)."""
+    chunks = _build_chunks_for_doc(app, clean_doc, report)
+    _commit_doc_batch(app, [(clean_doc, chunks)], report)
 
 
 def run_wake(app: App, *, sources: Sequence[str] | None = None) -> WakeReport:
@@ -124,62 +165,79 @@ def run_wake(app: App, *, sources: Sequence[str] | None = None) -> WakeReport:
         for src in app.cfg.sources:
             if wanted is not None and src.name not in wanted:
                 continue
-            if src.type not in ("vault", "library", "traces"):
+            if not src.path:
                 continue
             root = app.cfg.resolve_path(src.path)
             if not root.exists():
-                report.errors.append(f"source {src.name!r} path does not exist: {root}")
+                report.errors.append(f"source {src.name!r}: path does not exist: {root}")
                 continue
+
             active_skipped_ids: set[str] = set()
-            try:
-                if src.type == "vault":
-                    docs, links, issues = scan_vault(src, root)
-                elif src.type == "traces":
-                    docs, active_skipped_ids = scan_traces(src, root, app.cfg.traces)
-                    links, issues = [], []
-                else:
-                    docs = scan_library(src, root)
-                    links, issues = [], []
-            except Exception as e:
-                report.errors.append(f"source {src.name!r} scan failed: {e}")
+            if src.type == "vault":
+                docs, links, issues = scan_vault(src, root)
+                app.index.replace_lint_issues(src.name, issues)
+                report.lint_issues += len(issues)
+            elif src.type == "library":
+                docs, links = scan_library(src, root), []
+            elif src.type == "traces":
+                docs, active_skipped_ids = scan_traces(src, root, app.cfg.traces)
+                links = []
+            else:
                 continue
 
             existing_hashes = app.index.document_hashes(src.name)
             seen_ids: set[str] = set(active_skipped_ids)
+            pending_batch: list[tuple[RawDocument, list[Chunk]]] = []
+            pending_chunk_count = 0
+            updated_hashes: list[tuple[str, str]] = []
 
             for doc in docs:
                 seen_ids.add(doc.id)
                 clean_doc, redacted = _scrub_document(doc)
+                cur_hash = clean_doc.content_hash
                 prev_hash = existing_hashes.get(clean_doc.id)
-                if prev_hash == clean_doc.content_hash:
+                if prev_hash == cur_hash:
                     report.docs_unchanged += 1
                     continue
+
                 report.secrets_redacted += redacted
-                _ingest_document(app, clean_doc, report)
+                chunks = _build_chunks_for_doc(app, clean_doc, report)
+                pending_batch.append((clean_doc, chunks))
+                pending_chunk_count += len(chunks) if clean_doc.connector != "traces" else 0
                 if prev_hash is None:
                     report.docs_added += 1
                 else:
                     report.docs_updated += 1
-                # Always check dependent Layer 2 units (covers both edits and delete->recreate).
-                dirty = app.index.mark_units_dirty_for_doc(clean_doc.id, new_hash=clean_doc.content_hash)
+                    updated_hashes.append((clean_doc.id, cur_hash))
+
+                if pending_chunk_count >= _EMBED_BATCH_CHUNKS or len(pending_batch) >= 64:
+                    _commit_doc_batch(app, pending_batch, report)
+                    pending_batch.clear()
+                    pending_chunk_count = 0
+
+            if pending_batch:
+                _commit_doc_batch(app, pending_batch, report)
+
+            for doc_id, new_hash in updated_hashes:
+                dirty = app.index.mark_units_dirty_for_doc(doc_id, new_hash=new_hash)
                 if dirty:
                     app.vectors.set_units_dirty(dirty, dirty=True)
                     report.dirty_units_marked += len(dirty)
 
-            # Handle deleted documents
-            for gone_id in set(existing_hashes) - seen_ids:
-                deleted_chunk_ids = app.index.mark_document_deleted(gone_id)
-                if deleted_chunk_ids:
-                    app.vectors.delete("chunk", deleted_chunk_ids)
-                dirty = app.index.mark_units_dirty_for_doc(gone_id, new_hash=None)
+            # Handle deleted source documents: remove chunks + mark citing Layer 2 units dirty.
+            for deleted_id in set(existing_hashes) - seen_ids:
+                removed_chunks = app.index.mark_document_deleted(deleted_id)
+                if removed_chunks and app.cfg.vector_store.backend != "sqlite":
+                    app.vectors.delete("chunk", removed_chunks)
+                dirty = app.index.mark_units_dirty_for_doc(deleted_id, new_hash=None)
                 if dirty:
                     app.vectors.set_units_dirty(dirty, dirty=True)
                     report.dirty_units_marked += len(dirty)
                 report.docs_deleted += 1
 
-            app.index.replace_source_links(src.name, links)
-            app.index.replace_lint_issues(src.name, issues)
-            report.lint_issues += len(issues)
+            if src.type == "vault":
+                app.index.replace_source_links(src.name, links)
+
             report.sources_synced += 1
 
     return report

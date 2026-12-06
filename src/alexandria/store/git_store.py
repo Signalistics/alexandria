@@ -53,7 +53,11 @@ class GitStore:
             self._run("commit", "-q", "-m", "Initialize distilled knowledge store")
 
     def path_for(self, unit: KnowledgeUnit) -> Path:
-        return self.root / unit.kind.value / f"{unit.id}.md"
+        kind_dir = (self.root / unit.kind.value).resolve()
+        candidate = (kind_dir / f"{unit.id}.md").resolve()
+        if not candidate.is_relative_to(kind_dir):
+            raise ValueError(f"unsafe unit path for id {unit.id!r}")
+        return candidate
 
     def write(self, unit: KnowledgeUnit) -> Path:
         path = self.path_for(unit)
@@ -93,12 +97,6 @@ class GitStore:
                 return None
             self._run("commit", "-q", "-m", message)
             return self._run("rev-parse", "--short", "HEAD").strip()
-
-    def log(self, limit: int = 20) -> list[str]:
-        if not self.versioned:
-            return []
-        out = self._run("log", f"-{limit}", "--pretty=format:%h %ad %s", "--date=short")
-        return [line for line in out.splitlines() if line]
 
     def history(self, unit: KnowledgeUnit, limit: int = 50) -> list[dict[str, str]]:
         if not self.versioned:

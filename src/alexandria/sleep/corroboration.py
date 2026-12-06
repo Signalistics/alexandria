@@ -7,24 +7,24 @@ in the provenance graph.
 
 from __future__ import annotations
 
+import collections
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit, urlunsplit
 
-from ..model import Candidate, KnowledgeUnit, SourceRef, sha256
+from ..model import Candidate, KnowledgeUnit, RawDocument, SourceRef, sha256
+from ..text import confusable_skeleton, normalize_uri
 
 if TYPE_CHECKING:
     from ..app import App
 
 MAX_ANCESTRY_NODES = 10_000
-_WS = re.compile(r"\s+")
-_QUOTES = str.maketrans({0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"'})
+_AUTHOR_SPLIT = re.compile(r"[,;、]")
 
 
 def _norm_text(s: str) -> str:
-    return _WS.sub(" ", s.translate(_QUOTES)).strip().lower()
+    return confusable_skeleton(s)
 
 
 @dataclass(frozen=True)
@@ -46,32 +46,23 @@ class CorroborationResult:
         return not self.overflow and self.independent_count >= self.min_independent
 
 
-def normalize_uri(uri: str) -> str:
-    s = uri.strip()
-    if not s:
-        return ""
-    if "://" in s:
-        parts = urlsplit(s)
-        scheme = parts.scheme.lower()
-        netloc = parts.netloc.lower()
-        path = parts.path.rstrip("/") or "/"
-        return urlunsplit((scheme, netloc, path, parts.query, ""))
-    return s.replace("\\", "/").strip().lower()
-
-
 def normalize_authors(author: str | None) -> list[str]:
-    """Split comma/semicolon-separated author lists into individual normalized author identifiers."""
+    """Split comma/semicolon-separated author lists into individual confusable-folded identifiers."""
     if not author:
         return []
     out: list[str] = []
-    for part in re.split(r"[,;]", author):
-        cleaned = _WS.sub(" ", part).strip().lower()
+    for part in _AUTHOR_SPLIT.split(author):
+        cleaned = confusable_skeleton(part)
         if cleaned and cleaned not in out:
             out.append(cleaned)
     return out
 
 
-def _source_nodes(app: App, src: SourceRef) -> set[str]:
+def _source_nodes(
+    app: App,
+    src: SourceRef,
+    doc_cache: dict[str, RawDocument | None] | None = None,
+) -> set[str]:
     nodes: set[str] = set()
     if src.doc_id:
         nodes.add(f"doc:{src.doc_id}")
@@ -84,7 +75,12 @@ def _source_nodes(app: App, src: SourceRef) -> set[str]:
 
     # Always inspect the Layer 1 document (when present) for `source_url` and pre-Phase-2.5 `text` hash fallback.
     if src.doc_id and not src.doc_id.startswith(("unit:", "signal:")):
-        doc = app.index.get_document(src.doc_id, include_traces=True)
+        if doc_cache is not None and src.doc_id in doc_cache:
+            doc = doc_cache[src.doc_id]
+        else:
+            doc = app.index.get_document(src.doc_id, include_traces=True)
+            if doc_cache is not None:
+                doc_cache[src.doc_id] = doc
         if doc is not None:
             raw_url = doc.front_matter.get("source_url") or doc.metadata.get("source_url")
             if raw_url:
@@ -111,6 +107,8 @@ def collect_ancestry(
     candidate: Candidate | None = None,
     working: Mapping[str, KnowledgeUnit] | None = None,
     max_nodes: int = MAX_ANCESTRY_NODES,
+    _doc_cache: dict[str, RawDocument | None] | None = None,
+    _unit_cache: dict[str, KnowledgeUnit | None] | None = None,
 ) -> AncestryResult:
     """Walk provenance ancestry (`unit`, `doc`, `uri`, `sha256`, `author`, `supersedes`, `depends_on`).
 
@@ -118,7 +116,9 @@ def collect_ancestry(
     """
     nodes: set[str] = set()
     seen_units: set[str] = set()
-    queue: list[str] = []
+    queue: collections.deque[str] = collections.deque()
+    doc_cache = _doc_cache if _doc_cache is not None else {}
+    unit_cache = _unit_cache if _unit_cache is not None else {}
 
     def _add(item: str) -> bool:
         if len(nodes) >= max_nodes and item not in nodes:
@@ -128,7 +128,7 @@ def collect_ancestry(
 
     if candidate is not None:
         for src in candidate.sources:
-            for n in _source_nodes(app, src):
+            for n in _source_nodes(app, src, doc_cache):
                 if not _add(n):
                     return AncestryResult(nodes=frozenset(nodes), overflow=True)
         for dep in candidate.depends_on:
@@ -140,7 +140,7 @@ def collect_ancestry(
             return AncestryResult(nodes=frozenset(nodes), overflow=True)
         seen_units.add(unit.id)
         for src in unit.sources:
-            for n in _source_nodes(app, src):
+            for n in _source_nodes(app, src, doc_cache):
                 if not _add(n):
                     return AncestryResult(nodes=frozenset(nodes), overflow=True)
         for link in (*unit.supersedes, *unit.depends_on):
@@ -148,17 +148,23 @@ def collect_ancestry(
                 queue.append(link)
 
     while queue:
-        uid = queue.pop(0)
+        uid = queue.popleft()
         if uid in seen_units:
             continue
         seen_units.add(uid)
         if not _add(f"unit:{uid}"):
             return AncestryResult(nodes=frozenset(nodes), overflow=True)
-        linked = (working.get(uid) if working else None) or app.index.get_unit(uid)
+        linked = working.get(uid) if working else None
+        if linked is None:
+            if uid in unit_cache:
+                linked = unit_cache[uid]
+            else:
+                linked = app.index.get_unit(uid)
+                unit_cache[uid] = linked
         if linked is None:
             continue
         for src in linked.sources:
-            for n in _source_nodes(app, src):
+            for n in _source_nodes(app, src, doc_cache):
                 if not _add(n):
                     return AncestryResult(nodes=frozenset(nodes), overflow=True)
         for nxt in (*linked.supersedes, *linked.depends_on):
@@ -177,8 +183,24 @@ def shares_ancestry(
     max_nodes: int = MAX_ANCESTRY_NODES,
 ) -> tuple[list[str], bool]:
     """Return `(sorted_shared_nodes, overflow)` between a candidate and an existing unit."""
-    c_anc = collect_ancestry(app, candidate=candidate, working=working, max_nodes=max_nodes)
-    t_anc = collect_ancestry(app, unit=target, working=working, max_nodes=max_nodes)
+    doc_cache: dict[str, RawDocument | None] = {}
+    unit_cache: dict[str, KnowledgeUnit | None] = {}
+    c_anc = collect_ancestry(
+        app,
+        candidate=candidate,
+        working=working,
+        max_nodes=max_nodes,
+        _doc_cache=doc_cache,
+        _unit_cache=unit_cache,
+    )
+    t_anc = collect_ancestry(
+        app,
+        unit=target,
+        working=working,
+        max_nodes=max_nodes,
+        _doc_cache=doc_cache,
+        _unit_cache=unit_cache,
+    )
     if c_anc.overflow or t_anc.overflow:
         return ["ancestry_overflow"], True
     shared = sorted(c_anc.nodes & t_anc.nodes)
@@ -199,7 +221,16 @@ def check_independent_corroboration(
     Every accepted corroborator must share ZERO provenance nodes with `candidate` and ZERO
     provenance nodes with every other accepted corroborator. Fails closed on graph overflow.
     """
-    c_anc = collect_ancestry(app, candidate=candidate, working=working, max_nodes=max_nodes)
+    doc_cache: dict[str, RawDocument | None] = {}
+    unit_cache: dict[str, KnowledgeUnit | None] = {}
+    c_anc = collect_ancestry(
+        app,
+        candidate=candidate,
+        working=working,
+        max_nodes=max_nodes,
+        _doc_cache=doc_cache,
+        _unit_cache=unit_cache,
+    )
     if c_anc.overflow:
         return CorroborationResult(
             independent_count=0,
@@ -211,7 +242,14 @@ def check_independent_corroboration(
     shared_all: set[str] = set()
     eligible: list[tuple[str, frozenset[str]]] = []
     for u in corroborators:
-        u_anc = collect_ancestry(app, unit=u, working=working, max_nodes=max_nodes)
+        u_anc = collect_ancestry(
+            app,
+            unit=u,
+            working=working,
+            max_nodes=max_nodes,
+            _doc_cache=doc_cache,
+            _unit_cache=unit_cache,
+        )
         if u_anc.overflow:
             return CorroborationResult(
                 independent_count=0,

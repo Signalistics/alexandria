@@ -43,6 +43,8 @@ untouched while maintaining a parallel git-backed distilled knowledge layer.
     Knowledge with git history/Verify/Edit/Retire, SVG Knowledge Graph, admin Factory & Bisect,
     Quick Drop / File Upload modal, API-key login).
   - Stateless Streamable HTTP `/mcp` + read-only-default stdio `alexandria mcp`, REST `/api/*`,
-    `none` / `api_keys` / `proxy` auth, browser CSRF + CSP headers, secret scrubbing & filename
-    skipping, hardened prompt-injection tripwire, zero telemetry, and a 65-test verification suite
-    including an offline adversarial poisoning suite.
+    `none` / `api_keys` / `proxy` auth with isolated `user:`/`key:` personal namespaces, browser
+    CSRF + CSP headers, secret scrubbing & filename skipping, UTS #39 confusable/homoglyph &
+    invisible-character hardening across injection detection, corroboration, numeric grounding, and
+    speaker attribution, zip-bomb/ReDoS/symlink-escape defenses, strict cross-ACL isolation, zero
+    telemetry, and a 73-test verification suite including offline poisoning and homoglyph suites.

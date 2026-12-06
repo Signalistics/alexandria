@@ -13,6 +13,14 @@ from pydantic import BaseModel, Field
 from .errors import ConfigError
 from .model import EVERYONE, DistillMode, Op, Role, TrustLevel, UnitKind
 
+
+def _env_secret(env_name: str | None) -> str | None:
+    if not env_name:
+        return None
+    val = os.environ.get(env_name, "").strip()
+    return val or None
+
+
 DEFAULT_VAULT_DISTILL_POLICY: dict[str, DistillMode] = {
     "reference": DistillMode.AUTO,
     "records": DistillMode.AUTO,
@@ -87,10 +95,7 @@ class ProviderConfig(BaseModel):
     extra_body: dict[str, Any] = Field(default_factory=dict)
 
     def api_key(self) -> str | None:
-        if not self.api_key_env:
-            return None
-        val = os.environ.get(self.api_key_env, "").strip()
-        return val or None
+        return _env_secret(self.api_key_env)
 
     def resolved_api(self) -> Literal["openai", "ollama"]:
         if self.api != "auto":
@@ -169,10 +174,7 @@ class EmbeddingConfig(BaseModel):
     timeout_s: float = 60.0
 
     def api_key(self) -> str | None:
-        if not self.api_key_env:
-            return None
-        val = os.environ.get(self.api_key_env, "").strip()
-        return val or None
+        return _env_secret(self.api_key_env)
 
 
 class RerankerConfig(BaseModel):
@@ -185,10 +187,7 @@ class RerankerConfig(BaseModel):
     timeout_s: float = 30.0
 
     def api_key(self) -> str | None:
-        if not self.api_key_env:
-            return None
-        val = os.environ.get(self.api_key_env, "").strip()
-        return val or None
+        return _env_secret(self.api_key_env)
 
 
 class VectorStoreConfig(BaseModel):
@@ -241,7 +240,6 @@ class SleepConfig(BaseModel):
     similarity_floor: float = 0.15
     merge_similarity: float = 0.25
     brief_min_units: int = 2
-    brief_min_questions: int = 2
     max_briefs_per_run: int = 20
     probe_sample: int = 10
     retention_drop_threshold: float = 0.2

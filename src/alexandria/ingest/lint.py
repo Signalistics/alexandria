@@ -20,6 +20,7 @@ import yaml
 
 from ..model import LintIssue
 from ..security.scrub import is_secret_file
+from ..text import safe_resolve_under
 
 _SKIP_DIRS = {
     ".git",
@@ -151,56 +152,36 @@ def _fm_str(fm: dict[str, Any], key: str) -> str:
     return str(val).strip()
 
 
-def _named_files(index: PathIndex, value: str, source: str, root: Path) -> set[str]:
+def _named_files(index: PathIndex, value: str, source: str, root: Path | None) -> set[str]:
     m = WIKILINK.fullmatch(value)
     target = link_target(m.group(1)) if m else value
     p = Path(target)
     if target.startswith("~/"):
         p = p.expanduser()
-    if p.is_absolute():
+    if p.is_absolute() and root is not None:
         with contextlib.suppress(ValueError):
             target = p.relative_to(root).as_posix()
     return index.resolve(target, source)
 
 
-def lint_vault(
-    root: Path,
+def lint_scanned_vault(
+    docs: Sequence[tuple[str, str, dict[str, Any]]],
+    mtimes: dict[str, float],
+    index: PathIndex,
     *,
+    root: Path | None = None,
     source_name: str = "vault",
     profile: str = "obsidian",
     review_days: int = 90,
     inbox_days: int = 7,
     frozen: Sequence[str] = (),
     nested_projects: Sequence[str] = (),
-    ignore: Sequence[str] = (),
     today: datetime.date | None = None,
 ) -> list[LintIssue]:
-    """Run read-only vault upkeep checks according to `profile` (`obsidian`, `alexandria`, `off`)."""
-    if profile == "off" or not root.exists():
+    """Run read-only vault upkeep checks on already-scanned vault files (single-pass reuse)."""
+    if profile == "off":
         return []
     today = today or datetime.date.today()
-    docs: list[tuple[str, str, dict[str, Any]]] = []
-    mtimes: dict[str, float] = {}
-
-    for dirpath, dirs, names in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".") and not d.startswith("_")]
-        for name in names:
-            if name.startswith(".") or is_secret_file(name):
-                continue
-            path = Path(dirpath, name)
-            with contextlib.suppress(OSError):
-                if is_secret_file(path.resolve().name):
-                    continue
-            rel = path.relative_to(root).as_posix()
-            if any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p) for p in ignore):
-                continue
-            mtimes[rel] = path.stat().st_mtime
-            if name.endswith(".md"):
-                text = path.read_text(encoding="utf-8", errors="replace")
-                fm, _ = split_front_matter(text)
-                docs.append((rel, text, fm))
-
-    index = PathIndex(list(mtimes.keys()))
     issues: list[LintIssue] = []
 
     def add(check: str, rel: str, msg: str) -> None:
@@ -244,7 +225,7 @@ def lint_vault(
             if due < today:
                 add("review", rel, f"review was due {due.isoformat()}")
             continue
-        if profile == "alexandria" and _needs_review(rel, frozen, nested_projects):
+        if profile == "alexandria" and _needs_review(rel, frozen, nested_projects) and rel in mtimes:
             age = (today - datetime.date.fromtimestamp(mtimes[rel])).days
             if age > review_days:
                 add(
@@ -321,3 +302,63 @@ def lint_vault(
             add("inbox", rel, f"in the inbox {age} days")
 
     return sorted(issues, key=lambda i: (i.check, i.path))
+
+
+def lint_vault(
+    root: Path,
+    *,
+    source_name: str = "vault",
+    profile: str = "obsidian",
+    review_days: int = 90,
+    inbox_days: int = 7,
+    frozen: Sequence[str] = (),
+    nested_projects: Sequence[str] = (),
+    ignore: Sequence[str] = (),
+    today: datetime.date | None = None,
+) -> list[LintIssue]:
+    """Run read-only vault upkeep checks according to `profile` (`obsidian`, `alexandria`, `off`)."""
+    if profile == "off" or not root.exists():
+        return []
+    root_resolved = root.resolve()
+    docs: list[tuple[str, str, dict[str, Any]]] = []
+    mtimes: dict[str, float] = {}
+
+    for dirpath, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".") and not d.startswith("_")]
+        for name in names:
+            if name.startswith("."):
+                continue
+            path = Path(dirpath, name)
+            if is_secret_file(path):
+                continue
+            resolved = safe_resolve_under(path, root_resolved)
+            if resolved is None or is_secret_file(resolved):
+                continue
+            rel = path.relative_to(root).as_posix()
+            if any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p) for p in ignore):
+                continue
+            try:
+                mtimes[rel] = resolved.stat().st_mtime
+            except OSError:
+                continue
+            if name.endswith(".md"):
+                try:
+                    text = resolved.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                fm, _ = split_front_matter(text)
+                docs.append((rel, text, fm))
+
+    return lint_scanned_vault(
+        docs,
+        mtimes,
+        PathIndex(list(mtimes.keys())),
+        root=root,
+        source_name=source_name,
+        profile=profile,
+        review_days=review_days,
+        inbox_days=inbox_days,
+        frozen=frozen,
+        nested_projects=nested_projects,
+        today=today,
+    )

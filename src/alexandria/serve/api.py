@@ -24,24 +24,20 @@ from ..ingest.wake import run_wake
 from ..model import (
     EVERYONE,
     Caller,
-    Change,
     ChangeStatus,
-    Signal,
-    SignalKind,
     SignalStatus,
     UnitKind,
     UnitStatus,
 )
 from ..people import build_digest, find_experts
-from ..security.acl import combine, normalize, visible
-from ..security.auth import SESSION_COOKIE, personal_group
+from ..security.acl import normalize, visible
+from ..security.auth import SESSION_COOKIE
 from ..security.scrub import is_secret_file
 from ..sleep.cycle import run_sleep
 from ..sleep.review import (
     REGRESSION_KEY,
     approve,
     clear_regression,
-    describe_change,
     edit_unit,
     reject,
     retire_unit,
@@ -49,45 +45,54 @@ from ..sleep.review import (
 )
 from ..store.bisect import bisect_retrieval
 from ..store.search import SearchFilters, hybrid_search
+from ..text import validate_http_url
 from .answer import ask
 from .context import build_query_context
 from .mcp_server import REQUEST_CALLER, build_mcp_server
+from .service import (
+    build_inbox_payload,
+    caller_personal_group,
+    change_visible,
+    create_flag,
+    get_document_detail,
+    list_subject_summaries,
+)
 
 if TYPE_CHECKING:
     from ..app import App
 
 
 class LoginBody(BaseModel):
-    key: str
+    key: str = Field(min_length=1, max_length=512)
 
 
 class AskBody(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=4000)
     subject: str | None = None
     include_history: bool = False
 
 
 class FlagBody(BaseModel):
-    text: str
-    suggested_update: str | None = None
+    text: str = Field(min_length=1, max_length=4000)
+    suggested_update: str | None = Field(default=None, max_length=16_000)
     unit_id: str | None = None
     doc_id: str | None = None
 
 
 class DropBody(BaseModel):
-    text: str = Field(min_length=1)
-    title: str | None = None
-    source_url: str | None = None
-    subject: str = "general"
+    text: str = Field(min_length=1, max_length=2_000_000)
+    title: str | None = Field(default=None, max_length=500)
+    source_url: str | None = Field(default=None, max_length=2048)
+    subject: str = Field(default="general", max_length=120)
     acl: list[str] | None = None
 
 
 class UploadDropBody(BaseModel):
-    filename: str = Field(min_length=1)
-    content_b64: str = Field(min_length=1)
-    title: str | None = None
-    source_url: str | None = None
-    subject: str = "general"
+    filename: str = Field(min_length=1, max_length=255)
+    content_b64: str = Field(min_length=1, max_length=21_000_000)
+    title: str | None = Field(default=None, max_length=500)
+    source_url: str | None = Field(default=None, max_length=2048)
+    subject: str = Field(default="general", max_length=120)
     acl: list[str] | None = None
 
 
@@ -139,13 +144,45 @@ def _build_transport_security(app: App) -> Any | None:
     return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=allowed)
 
 
+def _origin_allowed(raw_origin: str, headers: Any, public_url: str | None) -> bool:
+    try:
+        parsed = urlparse(raw_origin)
+        _ = parsed.port
+    except ValueError:
+        return False
+    origin_scheme = parsed.scheme.lower()
+    origin_netloc = parsed.netloc.lower()
+    if not origin_scheme or not origin_netloc:
+        return False
+    allowed_netlocs: set[str] = set()
+    allowed_pairs: set[tuple[str, str]] = set()
+    host_hdr = str(headers.get("host") or "").strip().lower()
+    if host_hdr:
+        allowed_netlocs.add(host_hdr)
+    if public_url:
+        try:
+            pub = urlparse(public_url)
+            if pub.netloc:
+                allowed_netlocs.add(pub.netloc.lower())
+                if pub.scheme:
+                    allowed_pairs.add((pub.scheme.lower(), pub.netloc.lower()))
+        except ValueError:
+            pass
+    if allowed_pairs and (origin_scheme, origin_netloc) in allowed_pairs:
+        return True
+    # When public_url specifies scheme+netloc, require scheme match if targeting public host.
+    if public_url and allowed_pairs and any(origin_netloc == nl for _, nl in allowed_pairs):
+        return False
+    return not allowed_netlocs or origin_netloc in allowed_netlocs
+
+
 def _is_csrf_violation(
     method: str,
     headers: Any,
     *,
     public_url: str | None = None,
 ) -> bool:
-    """Detect cross-site / sibling-port CSRF on browser-authenticated non-idempotent requests."""
+    """Detect cross-site / sibling-port / scheme-mismatch CSRF on browser-authenticated writes."""
     if method.upper() in ("GET", "HEAD", "OPTIONS"):
         return False
     auth_hdr = str(headers.get("authorization") or "").strip().lower()
@@ -158,19 +195,32 @@ def _is_csrf_violation(
 
     origin = str(headers.get("origin") or "").strip()
     if origin:
-        parsed_origin = urlparse(origin)
-        origin_netloc = parsed_origin.netloc.lower()
-        allowed: set[str] = set()
-        host_hdr = str(headers.get("host") or "").strip().lower()
-        if host_hdr:
-            allowed.add(host_hdr)
-        if public_url:
-            pub_netloc = urlparse(public_url).netloc.lower()
-            if pub_netloc:
-                allowed.add(pub_netloc)
-        if not origin_netloc or (allowed and origin_netloc not in allowed):
+        return not _origin_allowed(origin, headers, public_url)
+
+    referer = str(headers.get("referer") or "").strip()
+    if referer:
+        return not _origin_allowed(referer, headers, public_url)
+
+    # Cookie-authenticated browser form POST omitting Origin/Sec-Fetch-Site/Referer: block non-JSON.
+    if not sfs and headers.get("cookie"):
+        ct = str(headers.get("content-type") or "").strip().lower()
+        if ct and not ct.startswith("application/json"):
             return True
     return False
+
+
+def _collect_asgi_headers(raw_headers: list[tuple[bytes, bytes]]) -> dict[str, str]:
+    """Join duplicate ASGI headers properly (`; ` for Cookie, `, ` for multi-value headers)."""
+    out: dict[str, str] = {}
+    for k_b, v_b in raw_headers:
+        k = k_b.decode("latin1").lower()
+        v = v_b.decode("latin1")
+        if k in out:
+            sep = "; " if k == "cookie" else ", "
+            out[k] = f"{out[k]}{sep}{v}"
+        else:
+            out[k] = v
+    return out
 
 
 def _wrap_mcp_asgi(app: App, inner: Any) -> Any:
@@ -180,7 +230,7 @@ def _wrap_mcp_asgi(app: App, inner: Any) -> Any:
         if scope["type"] != "http":
             await inner(scope, receive, send)
             return
-        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+        headers = _collect_asgi_headers(scope.get("headers", []))
         if _is_csrf_violation(str(scope.get("method", "GET")), headers, public_url=app.cfg.serve.public_url):
             resp = JSONResponse(status_code=403, content={"detail": "cross-site write blocked"})
             await resp(scope, receive, send)
@@ -314,7 +364,7 @@ def create_app(app: App) -> FastAPI:
             "name": caller.name,
             "groups": caller.groups,
             "role": caller.role.value,
-            "personal_group": personal_group(caller.name),
+            "personal_group": caller_personal_group(caller),
         }
 
     @api.post("/api/auth/logout")
@@ -330,33 +380,20 @@ def create_app(app: App) -> FastAPI:
             "name": caller.name,
             "groups": caller.groups,
             "role": caller.role.value,
-            "personal_group": personal_group(caller.name),
+            "personal_group": caller_personal_group(caller),
         }
 
     # -- status, subjects, search, ask --------------------------------------------------------
 
     @api.get("/api/status")
-    def status(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
+    def status(caller: Caller = Depends(require_admin)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:status")
         return app.doctor()
 
     @api.get("/api/subjects")
     def subjects(caller: Caller = Depends(resolve_request_caller)) -> list[dict[str, Any]]:
         app.index.log_call(caller.name, "api:subjects")
-        docs = [d for d in app.index.list_documents() if visible(d.acl, caller.groups)]
-        units = [u for u in app.index.list_units(statuses=[UnitStatus.ACTIVE.value]) if visible(u.acl, caller.groups)]
-        doc_c = collections.Counter(d.subject for d in docs)
-        unit_c = collections.Counter(u.subject for u in units if u.kind != UnitKind.BRIEF)
-        briefs = {u.subject for u in units if u.kind == UnitKind.BRIEF}
-        return [
-            {
-                "subject": subj,
-                "documents": doc_c[subj],
-                "units": unit_c[subj],
-                "has_brief": subj in briefs,
-            }
-            for subj in sorted(set(doc_c) | set(unit_c) | briefs)
-        ]
+        return list_subject_summaries(app, caller.groups)
 
     @api.get("/api/search")
     def search_endpoint(
@@ -430,19 +467,7 @@ def create_app(app: App) -> FastAPI:
             "abstention_reason": ans.abstention_reason,
             "answer": ans.text,
             "latency_ms": ans.latency_ms,
-            "citations": [
-                {
-                    "n": c.n,
-                    "kind": c.kind,
-                    "id": c.id,
-                    "title": c.title,
-                    "uri": c.uri,
-                    "doc_id": c.doc_id,
-                    "stale": c.stale,
-                    "dirty": c.dirty,
-                }
-                for c in ans.citations
-            ],
+            "citations": [c.to_dict() for c in ans.citations],
         }
 
     @api.get("/api/context")
@@ -493,19 +518,23 @@ def create_app(app: App) -> FastAPI:
         caller: Caller = Depends(resolve_request_caller),
     ) -> list[dict[str, Any]]:
         app.index.log_call(caller.name, "api:documents")
-        docs = [d for d in app.index.list_documents(subject=subject, bucket=bucket) if visible(d.acl, caller.groups)]
+        docs = [
+            d
+            for d in app.index.list_document_summaries(subject=subject, bucket=bucket)
+            if visible(d["acl"], caller.groups)
+        ]
         return [
             {
-                "id": d.id,
-                "source": d.source,
-                "uri": d.uri,
-                "title": d.title,
-                "subject": d.subject,
-                "bucket": d.bucket,
-                "status": d.doc_status,
-                "superseded_by": d.superseded_by,
-                "acl": d.acl,
-                "effective_date": d.effective_date.isoformat() if d.effective_date else None,
+                "id": d["id"],
+                "source": d["source"],
+                "uri": d["uri"],
+                "title": d["title"],
+                "subject": d["subject"],
+                "bucket": d["bucket"],
+                "status": d["doc_status"],
+                "superseded_by": d["superseded_by"],
+                "acl": d["acl"],
+                "effective_date": d["effective_date"],
             }
             for d in docs
         ]
@@ -516,32 +545,10 @@ def create_app(app: App) -> FastAPI:
         caller: Caller = Depends(resolve_request_caller),
     ) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:get_document")
-        doc = app.index.get_document(doc_id)
-        if doc is None or not visible(doc.acl, caller.groups):
+        detail = get_document_detail(app, doc_id, caller)
+        if detail is None:
             raise HTTPException(status_code=404, detail="document not found")
-        links = app.index.links_for_document(doc.id)
-        units = [
-            u
-            for u in app.index.units_citing_document(doc.id)
-            if visible(u.acl, caller.groups) and (u.status != UnitStatus.DRAFT or caller.is_reviewer)
-        ]
-        return {
-            "id": doc.id,
-            "source": doc.source,
-            "uri": doc.uri,
-            "title": doc.title,
-            "subject": doc.subject,
-            "bucket": doc.bucket,
-            "status": doc.doc_status,
-            "superseded_by": doc.superseded_by,
-            "front_matter": doc.front_matter,
-            "text": doc.text,
-            "links": {
-                "outbound": [lk.model_dump() for lk in links["outbound"]],
-                "inbound": [lk.model_dump() for lk in links["inbound"]],
-            },
-            "distilled_units": [{"id": u.id, "kind": u.kind.value, "title": u.title, "dirty": u.dirty} for u in units],
-        }
+        return detail
 
     @api.get("/api/units")
     def list_units_endpoint(
@@ -619,27 +626,17 @@ def create_app(app: App) -> FastAPI:
     @api.post("/api/flags")
     def flag_endpoint(body: FlagBody, caller: Caller = Depends(resolve_request_caller)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:flag")
-        sig_acl = normalize(caller.groups)
-        if body.unit_id:
-            target_u = app.index.get_unit(body.unit_id)
-            if target_u is None or not visible(target_u.acl, caller.groups):
-                raise HTTPException(status_code=404, detail="referenced unit not found")
-            sig_acl = combine([sig_acl, target_u.acl])
-        if body.doc_id:
-            target_d = app.index.get_document(body.doc_id)
-            if target_d is None or not visible(target_d.acl, caller.groups):
-                raise HTTPException(status_code=404, detail="referenced document not found")
-            sig_acl = combine([sig_acl, target_d.acl])
-        sig = Signal(
-            kind=SignalKind.FLAG,
-            text=body.text.strip(),
-            suggested_update=body.suggested_update.strip() if body.suggested_update else None,
-            unit_id=body.unit_id,
-            doc_id=body.doc_id,
-            reporter=caller.name,
-            acl=sig_acl,
-        )
-        app.index.add_signal(sig)
+        try:
+            sig = create_flag(
+                app,
+                caller,
+                body.text,
+                suggested_update=body.suggested_update,
+                unit_id=body.unit_id,
+                doc_id=body.doc_id,
+            )
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
         return {"id": sig.id, "status": sig.status.value}
 
     @api.post("/api/ingest")
@@ -648,36 +645,42 @@ def create_app(app: App) -> FastAPI:
         rep = run_wake(app)
         return rep.__dict__
 
-    def _change_visible(change: Change, caller: Caller) -> bool:
-        if change.unit is not None and not visible(change.unit.acl, caller.groups):
-            return False
-        for tid in change.target_ids:
-            t = app.index.get_unit(tid)
-            if t is not None and not visible(t.acl, caller.groups):
-                return False
-        return True
-
     def _resolve_drop_acl(requested: list[str] | None, caller: Caller) -> list[str]:
         if requested:
             acl = normalize(requested)
         else:
-            pg = personal_group(caller.name)
-            acl = [pg] if pg else [EVERYONE]
+            pg = caller_personal_group(caller)
+            if pg:
+                acl = [pg]
+            elif caller.is_admin:
+                acl = [EVERYONE]
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="private bucket unavailable for this identity; pass an explicit acl",
+                )
         if not caller.is_admin:
             held = set(caller.groups) | {EVERYONE}
             if acl != [EVERYONE] and not set(acl).issubset(held):
                 raise HTTPException(status_code=403, detail="cannot drop into an ACL group you do not belong to")
         return acl
 
+    def _validated_source_url(raw_url: str | None) -> str | None:
+        try:
+            return validate_http_url(raw_url)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
     @api.post("/api/drops")
     def drop_endpoint(body: DropBody, caller: Caller = Depends(resolve_request_caller)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:drop")
+        clean_url = _validated_source_url(body.source_url)
         requested_acl = _resolve_drop_acl(body.acl, caller)
         res = save_drop(
             app,
             text=body.text,
             title=body.title,
-            source_url=body.source_url,
+            source_url=clean_url,
             subject=body.subject,
             acl=requested_acl,
             reporter=caller.name,
@@ -687,8 +690,10 @@ def create_app(app: App) -> FastAPI:
     @api.post("/api/drops/upload")
     def upload_drop_endpoint(body: UploadDropBody, caller: Caller = Depends(resolve_request_caller)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:drop_upload")
+        if any(ord(ch) < 32 or ch == "\x7f" for ch in body.filename):
+            raise HTTPException(status_code=400, detail="filename contains control characters")
         safe_name = Path(body.filename).name
-        if not safe_name or is_secret_file(safe_name):
+        if not safe_name or safe_name in (".", "..") or is_secret_file(safe_name):
             raise HTTPException(status_code=400, detail="filename is not allowed")
         suffix = Path(safe_name).suffix.lower()
         if suffix not in _UPLOAD_EXTS:
@@ -696,6 +701,7 @@ def create_app(app: App) -> FastAPI:
                 status_code=400,
                 detail=f"unsupported file type {suffix!r}; allowed: {', '.join(sorted(_UPLOAD_EXTS))}",
             )
+        clean_url = _validated_source_url(body.source_url)
         try:
             raw_bytes = base64.b64decode(body.content_b64, validate=True)
         except Exception as e:
@@ -720,7 +726,7 @@ def create_app(app: App) -> FastAPI:
             app,
             text=text,
             title=body.title or extracted_title or Path(safe_name).stem,
-            source_url=body.source_url,
+            source_url=clean_url,
             subject=body.subject,
             acl=requested_acl,
             reporter=caller.name,
@@ -730,34 +736,7 @@ def create_app(app: App) -> FastAPI:
     @api.get("/api/inbox")
     def inbox_endpoint(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:inbox")
-        pending = [
-            describe_change(app, c)
-            for c in app.index.list_changes(status=ChangeStatus.PENDING)
-            if _change_visible(c, caller)
-        ]
-        flags = [
-            s.model_dump(mode="json")
-            for s in app.index.list_signals(kind=SignalKind.FLAG, status=SignalStatus.OPEN)
-            if visible(s.acl, caller.groups)
-        ]
-        gaps = [
-            s.model_dump(mode="json")
-            for s in app.index.list_signals(kind=SignalKind.UNANSWERED, status=SignalStatus.OPEN)
-            if visible(s.acl, caller.groups)
-        ]
-        lint_items = [i.model_dump() for i in app.visible_lint_issues(caller)]
-        auto_applied = [
-            c.model_dump(mode="json")
-            for c in app.index.list_changes(status=ChangeStatus.APPLIED, limit=40)
-            if not c.needs_review and c.op.value != "NOOP" and _change_visible(c, caller)
-        ]
-        return {
-            "pending_changes": pending,
-            "flags": flags,
-            "gaps": gaps,
-            "lint_issues": lint_items,
-            "auto_applied": auto_applied,
-        }
+        return build_inbox_payload(app, caller, include_auto_applied=True)
 
     @api.post("/api/changes/{change_id}/approve")
     def approve_endpoint(
@@ -767,7 +746,7 @@ def create_app(app: App) -> FastAPI:
     ) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:approve")
         chg = app.index.get_change(change_id)
-        if chg is None or not _change_visible(chg, caller):
+        if chg is None or not change_visible(app, chg, caller.groups):
             raise HTTPException(status_code=404, detail="change not found")
         payload = body or ApproveBody()
         res = approve(
@@ -789,7 +768,7 @@ def create_app(app: App) -> FastAPI:
     ) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:reject")
         chg = app.index.get_change(change_id)
-        if chg is None or not _change_visible(chg, caller):
+        if chg is None or not change_visible(app, chg, caller.groups):
             raise HTTPException(status_code=404, detail="change not found")
         res = reject(app, change_id, by=caller.name, note=(body.note if body else None))
         return res.model_dump(mode="json")
@@ -852,7 +831,9 @@ def create_app(app: App) -> FastAPI:
         caller: Caller = Depends(resolve_request_caller),
     ) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:graph")
-        docs = [d for d in app.index.list_documents(subject=subject) if visible(d.acl, caller.groups)][:limit]
+        docs = [d for d in app.index.list_document_summaries(subject=subject) if visible(d["acl"], caller.groups)][
+            :limit
+        ]
         units = [
             u
             for u in app.index.list_units(subject=subject, statuses=[UnitStatus.ACTIVE.value])
@@ -863,15 +844,15 @@ def create_app(app: App) -> FastAPI:
         for d in docs:
             nodes.append(
                 {
-                    "id": d.id,
-                    "label": d.title,
+                    "id": d["id"],
+                    "label": d["title"],
                     "layer": "doc",
-                    "kind": d.bucket,
-                    "subject": d.subject,
-                    "uri": d.uri,
+                    "kind": d["bucket"],
+                    "subject": d["subject"],
+                    "uri": d["uri"],
                 }
             )
-            node_ids.add(d.id)
+            node_ids.add(d["id"])
         for u in units:
             nodes.append(
                 {
@@ -887,7 +868,7 @@ def create_app(app: App) -> FastAPI:
 
         edges: list[dict[str, str]] = []
         seen_edges: set[tuple[str, str, str]] = set()
-        doc_ids = [d.id for d in docs]
+        doc_ids = [d["id"] for d in docs]
         for lk in app.index.doc_links_between(doc_ids):
             if lk.source_doc_id in node_ids and lk.target_doc_id in node_ids and lk.source_doc_id != lk.target_doc_id:
                 key = (lk.source_doc_id, lk.target_doc_id, "wikilink")
@@ -914,10 +895,15 @@ def create_app(app: App) -> FastAPI:
     @api.get("/api/factory")
     def factory_endpoint(caller: Caller = Depends(require_admin)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:factory")
+        applied_raw = app.index.list_changes(status=ChangeStatus.APPLIED, limit=40)
+        target_ids = {tid for c in applied_raw for tid in c.target_ids}
+        units_cache = app.index.units_by_id(target_ids) if target_ids else {}
         auto_applied = [
             c.model_dump(mode="json")
-            for c in app.index.list_changes(status=ChangeStatus.APPLIED, limit=40)
-            if not c.needs_review and c.op.value != "NOOP" and _change_visible(c, caller)
+            for c in applied_raw
+            if not c.needs_review
+            and c.op.value != "NOOP"
+            and change_visible(app, c, caller.groups, units_cache=units_cache)
         ]
         return {
             "stats": app.index.stats(),

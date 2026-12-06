@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import datetime
 import json
-import re
 from typing import TYPE_CHECKING
 
 from ..model import (
@@ -25,14 +24,12 @@ from ..model import (
 from ..security import acl as acl_mod
 from ..store.embed import Vector
 from ..store.vectors import SearchFilters
+from ..text import extract_numbers
 from .corroboration import shares_ancestry
 from .prompts import CONSOLIDATE_SYSTEM, consolidation_schema
 
 if TYPE_CHECKING:
     from ..app import App
-
-_NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
-_STEP = re.compile(r"(?:^|(?<=\s))\d{1,2}[.)](?=\s)")
 
 
 def _merge_sources(a: list[SourceRef], b: list[SourceRef]) -> list[SourceRef]:
@@ -47,8 +44,8 @@ def _merge_sources(a: list[SourceRef], b: list[SourceRef]) -> list[SourceRef]:
 
 
 def _lost_numbers(candidate: str, merged: str) -> list[str]:
-    have = {n.replace(",", "") for n in _NUM.findall(_STEP.sub(" ", merged))}
-    return [n for n in _NUM.findall(_STEP.sub(" ", candidate)) if n.replace(",", "") not in have]
+    have = set(extract_numbers(merged))
+    return [n for n in extract_numbers(candidate) if n not in have]
 
 
 def _union(a: list[str], b: list[str]) -> list[str]:
@@ -88,12 +85,21 @@ class Consolidator:
         if cand.target_hint:
             scored[cand.target_hint] = 1.0
 
+        ranked = [
+            (uid, sim)
+            for uid, sim in sorted(scored.items(), key=lambda kv: -kv[1])
+            if sim >= cfg.similarity_floor or uid == cand.target_hint
+        ]
+        missing = [uid for uid, _ in ranked if uid not in self.working]
+        fetched = self.app.index.units_by_id(missing) if missing else {}
+
         out: list[tuple[KnowledgeUnit, float]] = []
-        for uid, sim in sorted(scored.items(), key=lambda kv: -kv[1]):
-            if sim < cfg.similarity_floor and uid != cand.target_hint:
-                continue
-            u = self.current(uid)
+        for uid, sim in ranked:
+            u = self.working.get(uid) or fetched.get(uid)
             if u is None or u.status != UnitStatus.ACTIVE or u.kind == UnitKind.BRIEF:
+                continue
+            # Strict cross-ACL isolation: never feed a narrower/disjoint unit into a candidate's LLM prompt.
+            if not (acl_mod.covers(u.acl, cand.acl) or acl_mod.same_audience(u.acl, cand.acl)):
                 continue
             out.append((u, sim))
             if len(out) >= cfg.similar_k:

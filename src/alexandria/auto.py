@@ -9,7 +9,6 @@ import threading
 from typing import TYPE_CHECKING
 
 from .ingest.wake import run_wake
-from .model import SignalKind, SignalStatus
 from .sleep.cycle import run_sleep
 
 if TYPE_CHECKING:
@@ -69,14 +68,10 @@ class Scheduler:
         if uncons >= cfg.sleep_when_buffer and cfg.sleep_when_buffer > 0:
             return f"buffer ({uncons} chunks)"
         # Only count actionable flags (those with a suggested_update that sleep will consume).
-        actionable_flags = sum(
-            1
-            for s in self.app.index.list_signals(kind=SignalKind.FLAG, status=SignalStatus.OPEN)
-            if (s.suggested_update or "").strip()
-        )
+        actionable_flags = self.app.index.count_actionable_flags()
         if actionable_flags >= cfg.sleep_when_flags and cfg.sleep_when_flags > 0:
             return f"flags ({actionable_flags} open)"
-        has_dirty = bool(self.app.index.dirty_units())
+        has_dirty = self.app.index.has_dirty_units()
         hhmm = _parse_hhmm(cfg.sleep_at)
         if hhmm is not None and (uncons > 0 or actionable_flags > 0 or has_dirty):
             target_today = now.replace(hour=hhmm[0], minute=hhmm[1], second=0, microsecond=0)

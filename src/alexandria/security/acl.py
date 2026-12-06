@@ -1,7 +1,10 @@
-"""Access-control algebra.
+"""ACL algebra: visibility, intersection (`combine`), audience comparison, and containment.
 
-`"everyone"` is the universal open group held implicitly by every authenticated caller.
-Permissions only ever intersect (narrow); combining ACLs can never widen visibility.
+Invariants:
+- `"everyone"` is the universal open group: every authenticated caller implicitly holds `"everyone"`.
+- `"*"` (`ADMIN`) sees everything and is always collapsed to a singleton `["*"]`.
+- `combine` intersects audiences so permissions NEVER widen across combined sources.
+- Invisible/control/combining characters are stripped and NFKC-normalized so confusable spoofing fails.
 """
 
 from __future__ import annotations
@@ -9,48 +12,55 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 
 from ..model import ADMIN, EVERYONE
+from ..text import strip_invisible_and_marks
 
 
-def normalize(acl: Sequence[str]) -> list[str]:
-    cleaned = sorted({g.strip() for g in acl if g and g.strip()})
+def _clean_group(raw: str) -> str:
+    return strip_invisible_and_marks(raw, preserve_newlines=False).strip()
+
+
+def normalize(groups: Sequence[str] | None) -> list[str]:
+    """Normalize an ACL list: strip invisibles, collapse singleton `*`, default empty to `["everyone"]`."""
+    if not groups:
+        return [EVERYONE]
+    cleaned = sorted({_clean_group(g) for g in groups if g and _clean_group(g)})
     if not cleaned:
         return [EVERYONE]
+    if ADMIN in cleaned:
+        return [ADMIN]
     if EVERYONE in cleaned and len(cleaned) > 1:
         cleaned = [g for g in cleaned if g != EVERYONE]
     return cleaned
 
 
-def combine(acls: Iterable[Sequence[str]]) -> list[str]:
-    """Intersect ACLs without ever widening access.
-
-    `["everyone"]` acts as the identity element for intersection (`everyone ∩ ops = ops`).
-    Disjoint non-everyone ACLs narrow to a synthetic conjunction that requires holding all groups
-    or admin access (handled as empty -> `["__restricted__"]`).
-    """
-    lists = [normalize(a) for a in acls]
-    if not lists:
-        return [EVERYONE]
-    specific = [set(a) for a in lists if a != [EVERYONE]]
-    if not specific:
-        return [EVERYONE]
-    common = set.intersection(*specific)
-    if common:
-        return sorted(common)
-    # Disjoint specific groups: no single group covers both, so restrict to admin only.
-    return [ADMIN]
-
-
-def visible(resource_acl: Sequence[str], caller_groups: Sequence[str]) -> bool:
-    """Whether a caller holding `caller_groups` may read a resource with `resource_acl`."""
-    res = normalize(resource_acl)
-    held = {g.strip() for g in caller_groups if g and g.strip()} | {EVERYONE}
-    if ADMIN in held:
+def visible(item_acl: Sequence[str], caller_groups: Sequence[str]) -> bool:
+    """Return True iff `caller_groups` may read an item guarded by `item_acl`."""
+    caller = {_clean_group(g) for g in caller_groups if g and _clean_group(g)}
+    if ADMIN in caller:
         return True
-    if res == [ADMIN]:
+    caller.add(EVERYONE)
+    norm_acl = normalize(item_acl)
+    if norm_acl == [EVERYONE]:
+        return True
+    if norm_acl == [ADMIN]:
         return False
-    if res == [EVERYONE]:
-        return True
-    return bool(set(res) & held)
+    return bool(caller & set(norm_acl))
+
+
+def combine(acls: Iterable[Sequence[str]]) -> list[str]:
+    """Intersect multiple ACLs without ever widening access."""
+    sets: list[set[str]] = []
+    for raw in acls:
+        norm = normalize(raw)
+        if norm == [EVERYONE]:
+            continue
+        if norm == [ADMIN]:
+            return [ADMIN]
+        sets.append(set(norm))
+    if not sets:
+        return [EVERYONE]
+    inter = set.intersection(*sets)
+    return sorted(inter) if inter else [ADMIN]
 
 
 def same_audience(a: Sequence[str], b: Sequence[str]) -> bool:
@@ -58,15 +68,10 @@ def same_audience(a: Sequence[str], b: Sequence[str]) -> bool:
 
 
 def covers(wider: Sequence[str], narrower: Sequence[str]) -> bool:
-    """True when every caller who can see `narrower` can also see `wider`."""
-    w = normalize(wider)
-    n = normalize(narrower)
-    if w == [EVERYONE]:
+    """Return True iff every reader allowed by `narrower` is also allowed by `wider`."""
+    w, n = normalize(wider), normalize(narrower)
+    if w == [EVERYONE] or n == [ADMIN]:
         return True
-    if n == [EVERYONE]:
-        return False
-    if n == [ADMIN]:
-        return True
-    if w == [ADMIN]:
+    if w == [ADMIN] or n == [EVERYONE]:
         return False
     return set(n).issubset(set(w))

@@ -49,10 +49,14 @@ class App:
         self.reranker: Reranker = reranker or build_reranker(cfg.reranker)
         self.vectors: VectorStore = vectors or build_vector_store(cfg.vector_store, self.index)
         self.llm: LLM = llm or LLMRouter(cfg.llm, index=self.index)
-        self.auth = AuthResolver(cfg.auth, default_groups=cfg.serve.default_groups)
+        self.auth = AuthResolver(cfg.auth)
         self._lock_path = self.data_dir / "alexandria.lock"
 
     def close(self) -> None:
+        for comp in (self.llm, self.embedder, self.reranker):
+            close_fn = getattr(comp, "close", None)
+            if callable(close_fn):
+                close_fn()
         self.index.close()
 
     @contextmanager
@@ -107,12 +111,14 @@ class App:
             # Sync canonical git-backed distilled units into SQLite, pruning ghost units removed from git.
             git_units = list(self.git_store.iter_units())
             git_ids = {u.id for u in git_units}
-            for existing_u in self.index.list_units():
-                if existing_u.id not in git_ids:
-                    self.index.delete_unit(existing_u.id)
+            existing_by_id = {u.id: u for u in self.index.list_units()}
+            for existing_id in existing_by_id:
+                if existing_id not in git_ids:
+                    self.index.delete_unit(existing_id)
 
+            doc_hashes = self.index.all_document_hashes() if any(u.id not in existing_by_id for u in git_units) else {}
             for git_unit in git_units:
-                existing = self.index.get_unit(git_unit.id)
+                existing = existing_by_id.get(git_unit.id)
                 if existing is not None:
                     git_unit.dirty = existing.dirty
                     git_unit.dirty_reason = existing.dirty_reason
@@ -120,8 +126,7 @@ class App:
                     # Recompute dirty flag against Layer 1 documents when rebuilding into a fresh DB.
                     doc_refs = [s for s in git_unit.sources if not s.doc_id.startswith(("signal:", "unit:"))]
                     git_unit.dirty = any(
-                        (d := self.index.get_document(s.doc_id, include_traces=True)) is None
-                        or (bool(s.doc_hash) and d.content_hash != s.doc_hash)
+                        (h := doc_hashes.get(s.doc_id)) is None or (bool(s.doc_hash) and h != s.doc_hash)
                         for s in doc_refs
                     )
                     if git_unit.dirty:
@@ -138,26 +143,27 @@ class App:
 
             chunks = self.index.all_chunks()
             if chunks:
-                vecs = self.embedder.embed([c.text for c in chunks])
-                points = [
-                    VectorPoint(id=ch.id, layer="chunk", vector=vec, payload=chunk_payload(ch))
-                    for ch, vec in zip(chunks, vecs, strict=True)
-                ]
-                for ch, vec in zip(chunks, vecs, strict=True):
-                    self.index.update_chunk_embedding(ch.id, vec)
-                if self.cfg.vector_store.backend != "sqlite":
-                    self.vectors.upsert(points)
+                embed_batch = 256
+                for i in range(0, len(chunks), embed_batch):
+                    batch = chunks[i : i + embed_batch]
+                    vecs = self.embedder.embed([c.text for c in batch])
+                    self.index.update_chunk_embeddings([(ch.id, vec) for ch, vec in zip(batch, vecs, strict=True)])
+                    if self.cfg.vector_store.backend != "sqlite":
+                        points = [
+                            VectorPoint(id=ch.id, layer="chunk", vector=vec, payload=chunk_payload(ch))
+                            for ch, vec in zip(batch, vecs, strict=True)
+                        ]
+                        self.vectors.upsert(points)
 
             units = self.index.list_units()
             if units:
                 uvecs = self.embedder.embed([u.embed_text() for u in units])
-                upoints = [
-                    VectorPoint(id=u.id, layer="unit", vector=vec, payload=unit_payload(u))
-                    for u, vec in zip(units, uvecs, strict=True)
-                ]
-                for u, vec in zip(units, uvecs, strict=True):
-                    self.index.update_unit_embedding(u.id, vec)
+                self.index.update_unit_embeddings([(u.id, vec) for u, vec in zip(units, uvecs, strict=True)])
                 if self.cfg.vector_store.backend != "sqlite":
+                    upoints = [
+                        VectorPoint(id=u.id, layer="unit", vector=vec, payload=unit_payload(u))
+                        for u, vec in zip(units, uvecs, strict=True)
+                    ]
                     self.vectors.upsert(upoints)
             return {"chunks": len(chunks), "units": len(units)}
 

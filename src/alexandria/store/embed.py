@@ -101,9 +101,15 @@ class ApiEmbedder:
             self.dimensions = int(vecs[0].shape[0])
         return vecs
 
-    def embed(self, texts: Sequence[str]) -> list[Vector]:
+    def embed(self, texts: Sequence[str], *, batch_size: int = 128) -> list[Vector]:
         prefix = self.cfg.document_prefix
-        return self._post([f"{prefix}{t}" for t in texts])
+        prefixed = [f"{prefix}{t}" for t in texts]
+        if len(prefixed) <= batch_size:
+            return self._post(prefixed)
+        out: list[Vector] = []
+        for i in range(0, len(prefixed), batch_size):
+            out.extend(self._post(prefixed[i : i + batch_size]))
+        return out
 
     def embed_query(self, query: str) -> Vector:
         prefix = self.cfg.query_prefix
@@ -111,6 +117,9 @@ class ApiEmbedder:
         if not res:
             return np.zeros(self.dimensions, dtype=np.float32)
         return res[0]
+
+    def close(self) -> None:
+        self.client.close()
 
 
 class FastEmbedder:

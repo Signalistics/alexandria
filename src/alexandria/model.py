@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 EVERYONE = "everyone"
 """Universal open group held implicitly by every authenticated caller."""
@@ -233,10 +234,21 @@ class SourceRef(BaseModel):
     trust: TrustLevel = TrustLevel.INTERNAL
 
 
+_UNIT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
 class KnowledgeUnit(BaseModel):
     """Layer 2 parallel distilled fact, lesson, decision, procedure, glossary or brief."""
 
     id: str = Field(default_factory=lambda: new_id("ku"))
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, val: str) -> str:
+        if ".." in val or not _UNIT_ID_RE.match(val):
+            raise ValueError(f"invalid unit id: {val!r}")
+        return val
+
     kind: UnitKind
     title: str
     body: str
@@ -303,7 +315,6 @@ class Candidate(BaseModel):
     acl: list[str] = Field(default_factory=lambda: [EVERYONE])
     valid_from: datetime | None = None
     quarantine: bool = False
-    shared_ancestry: bool = False
     distill_mode: DistillMode = DistillMode.AUTO
     from_signal: str | None = None
     target_hint: str | None = None

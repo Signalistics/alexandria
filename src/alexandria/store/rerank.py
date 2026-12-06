@@ -88,6 +88,9 @@ class ApiReranker:
         parsed = sorted(best_by_idx.items(), key=lambda pair: (-pair[1], pair[0]))
         return parsed[:limit]
 
+    def close(self) -> None:
+        self.client.close()
+
 
 class FastEmbedReranker:
     """Optional local ONNX cross-encoder via `fastembed.rerank.cross_encoder.TextCrossEncoder`."""

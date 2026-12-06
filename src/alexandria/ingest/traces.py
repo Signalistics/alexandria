@@ -7,7 +7,6 @@ human review.
 
 from __future__ import annotations
 
-import contextlib
 import datetime
 import fnmatch
 import json
@@ -22,6 +21,7 @@ from ..config import SourceConfig, TracesConfig
 from ..model import EVERYONE, DistillMode, RawDocument, TrustLevel, sha256
 from ..security.acl import normalize
 from ..security.scrub import is_secret_file
+from ..text import confusable_skeleton, parse_datetime, safe_resolve_under
 
 USER, AGENT = "USER", "AGENT"
 
@@ -54,13 +54,13 @@ def _short(val: Any, limit: int) -> str:
     return s if len(s) <= limit else s[: limit - 1] + "…"
 
 
+def _indent_turn(prefix: str, text: str) -> str:
+    """Indent embedded newlines so AGENT content can never forge a column-0 `USER:` turn header."""
+    return f"{prefix}: " + text.replace("\n", "\n  ")
+
+
 def _parse_iso(val: Any) -> datetime.datetime | None:
-    if not isinstance(val, str) or not val.strip():
-        return None
-    with contextlib.suppress(ValueError):
-        dt = datetime.datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
-        return dt.astimezone(datetime.UTC) if dt.tzinfo else dt.replace(tzinfo=datetime.UTC)
-    return None
+    return parse_datetime(val)
 
 
 def _blocks(content: Any) -> list[dict[str, Any]]:
@@ -91,7 +91,7 @@ def condense_messages(messages: Iterable[Mapping[str, Any]]) -> list[str]:
             if kind == "text":
                 text = _clean(str(b.get("text", "")))
                 if text:
-                    turns.append(f"{USER if role == 'user' else AGENT}: {text}")
+                    turns.append(_indent_turn(USER if role == "user" else AGENT, text))
             elif kind == "tool_use":
                 name = str(b.get("name", "tool"))
                 tool_names[str(b.get("id", ""))] = name
@@ -126,11 +126,11 @@ def parse_antigravity(raw: str) -> tuple[list[str], datetime.datetime | None]:
             m = _USER_REQ.search(content)
             text = _clean(m.group(1) if m else content)
             if text:
-                turns.append(f"{USER}: {text}")
+                turns.append(_indent_turn(USER, text))
         elif ev_type == "PLANNER_RESPONSE":
             content = _clean(str(ev.get("content") or ""))
             if content:
-                turns.append(f"{AGENT}: {content}")
+                turns.append(_indent_turn(AGENT, content))
             for tc in ev.get("tool_calls") or []:
                 if isinstance(tc, dict):
                     turns.append(f"{AGENT} used {tc.get('name', 'tool')}: {_short(tc.get('args', {}), 200)}")
@@ -253,18 +253,39 @@ def parse_transcript(raw: str, fmt: str = "auto") -> tuple[list[str], datetime.d
 
 
 def speaker_of(quote: str, text: str) -> str | None:
-    """Identify whether a quote in a condensed transcript was spoken by USER or AGENT."""
-    q = " ".join(quote.lower().split())[:120]
-    if len(q) < 8:
+    """Identify whether a quote in a condensed transcript was spoken by USER or AGENT.
+
+    Parses column-0 turn boundaries (since embedded newlines inside turns are indented by two spaces)
+    so an AGENT message containing `\\nUSER: ...` can never spoof USER attribution.
+    """
+    needle = confusable_skeleton(quote)
+    if len(needle) < 8:
         return None
-    needle = q[:60]
+    cur_speaker: str | None = None
+    cur_lines: list[str] = []
+
+    def _check_turn() -> str | None:
+        if cur_speaker is None or not cur_lines:
+            return None
+        turn_skel = confusable_skeleton(" ".join(cur_lines))
+        if needle in turn_skel or (len(needle) > 60 and needle[:60] in turn_skel):
+            return cur_speaker
+        return None
+
     for line in text.splitlines():
-        if needle in " ".join(line.lower().split()):
-            if line.startswith(f"{USER}:"):
-                return USER
-            if line.startswith((f"{AGENT}:", f"{AGENT} used", "TOOL ERROR")):
-                return AGENT
-    return None
+        if line.startswith(f"{USER}:"):
+            if (found := _check_turn()) is not None:
+                return found
+            cur_speaker = USER
+            cur_lines = [line[len(USER) + 1 :]]
+        elif line.startswith((f"{AGENT}:", f"{AGENT} used", "TOOL ERROR")):
+            if (found := _check_turn()) is not None:
+                return found
+            cur_speaker = AGENT
+            cur_lines = [line]
+        else:
+            cur_lines.append(line)
+    return _check_turn()
 
 
 def _resolve_trace_subject(rel: str, subject_map: dict[str, str], default: str) -> str:
@@ -296,6 +317,7 @@ def scan_traces(
     docs: list[RawDocument] = []
     active_ids: set[str] = set()
 
+    root_resolved = root.resolve()
     for dirpath, dirs, names in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__", "node_modules"))
         for name in sorted(names):
@@ -304,16 +326,22 @@ def scan_traces(
             if not name.endswith((".jsonl", ".json")) or name.endswith("_full.jsonl"):
                 continue
             path = Path(dirpath, name)
+            resolved = safe_resolve_under(path, root_resolved)
+            if resolved is None or is_secret_file(path) or is_secret_file(resolved):
+                continue
             rel = path.relative_to(root).as_posix()
             session_id = sha256(rel)[:12]
             uri = f"trace:{agent_name}/{session_id}"
             doc_id = "doc_" + sha256(f"{src.name}\0{uri}")[:16]
-            mtime = datetime.datetime.fromtimestamp(path.stat().st_mtime, tz=datetime.UTC)
+            try:
+                mtime = datetime.datetime.fromtimestamp(resolved.stat().st_mtime, tz=datetime.UTC)
+            except OSError:
+                continue
             if mtime > cutoff:
                 active_ids.add(doc_id)
                 continue  # Still active: wait for idle finalization without deleting prior ingest.
             try:
-                raw = path.read_text(encoding="utf-8", errors="replace")
+                raw = resolved.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
             turns, started = parse_transcript(raw, fmt=fmt)
