@@ -6,6 +6,7 @@ Adapted from Santhosraj/distill (MIT).
 from __future__ import annotations
 
 import random
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -53,13 +54,18 @@ class PruneReport:
 
 
 def ensure_probes(app: App, units: list[KnowledgeUnit]) -> int:
-    made = 0
+    todo: list[KnowledgeUnit] = []
     for u in units:
         if u.kind == UnitKind.BRIEF or u.status != UnitStatus.ACTIVE:
             continue
         p = app.index.probe_for_unit(u.id)
         if p is not None and p.unit_version == u.version:
             continue
+        todo.append(u)
+    if not todo:
+        return 0
+
+    def _gen(u: KnowledgeUnit) -> tuple[KnowledgeUnit, ProbeOut | None, LLMError | None]:
         try:
             out = app.llm.json(
                 "fast",
@@ -68,12 +74,26 @@ def ensure_probes(app: App, units: list[KnowledgeUnit]) -> int:
                 ProbeOut,
                 purpose="probe",
             )
+            return u, out, None
         except LLMError as e:
-            if is_outage(e):
-                raise
+            return u, None, e
+
+    workers = max(1, int(app.cfg.sleep.concurrency))
+    if workers > 1 and len(todo) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
+            results = list(pool.map(_gen, todo))
+    else:
+        results = [_gen(u) for u in todo]
+
+    made = 0
+    for u, out, err in results:
+        if err is not None:
+            if is_outage(err):
+                raise err
             continue
-        app.index.add_probe(Probe(unit_id=u.id, unit_version=u.version, question=out.question, answer=out.answer))
-        made += 1
+        if out is not None:
+            app.index.add_probe(Probe(unit_id=u.id, unit_version=u.version, question=out.question, answer=out.answer))
+            made += 1
     return made
 
 

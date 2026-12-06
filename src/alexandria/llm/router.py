@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from typing import Any, Protocol, TypeVar
 
@@ -95,6 +96,7 @@ class Endpoint:
         self.defaults = defaults
         self.api = cfg.resolved_api()
         self.structured = cfg.structured
+        self._step_lock = threading.Lock()
         headers = {"Content-Type": "application/json"}
         key = cfg.api_key()
         if key:
@@ -172,11 +174,12 @@ class Endpoint:
         )
 
     def step_down(self) -> bool:
-        idx = _STRUCTURED_LEVELS.index(self.structured)
-        if idx + 1 >= len(_STRUCTURED_LEVELS):
-            return False
-        self.structured = _STRUCTURED_LEVELS[idx + 1]  # type: ignore[assignment]
-        return True
+        with self._step_lock:
+            idx = _STRUCTURED_LEVELS.index(self.structured)
+            if idx + 1 >= len(_STRUCTURED_LEVELS):
+                return False
+            self.structured = _STRUCTURED_LEVELS[idx + 1]  # type: ignore[assignment]
+            return True
 
 
 class LLMRouter:
@@ -191,11 +194,13 @@ class LLMRouter:
         self.index = index
         self.transport = transport
         self._endpoints: dict[str, Endpoint] = {}
+        self._ep_lock = threading.Lock()
 
     def close(self) -> None:
-        for ep in self._endpoints.values():
-            ep.client.close()
-        self._endpoints.clear()
+        with self._ep_lock:
+            for ep in self._endpoints.values():
+                ep.client.close()
+            self._endpoints.clear()
 
     def ref(self, role: str, purpose: str) -> ModelRef:
         return self.cfg.resolve_model(role, purpose)
@@ -204,14 +209,15 @@ class LLMRouter:
         return self.ref(role, purpose).id
 
     def endpoint(self, provider: str) -> Endpoint:
-        if provider not in self._endpoints:
-            self._endpoints[provider] = Endpoint(
-                provider,
-                self.cfg.provider(provider),
-                self.cfg,
-                transport=self.transport,
-            )
-        return self._endpoints[provider]
+        with self._ep_lock:
+            if provider not in self._endpoints:
+                self._endpoints[provider] = Endpoint(
+                    provider,
+                    self.cfg.provider(provider),
+                    self.cfg,
+                    transport=self.transport,
+                )
+            return self._endpoints[provider]
 
     def _chat(
         self,

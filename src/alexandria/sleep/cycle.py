@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -104,22 +105,51 @@ def run_sleep(
             rep.chunks_skipped = len(plan.skipped)
             say(f"triage: {sum(len(b) for b in plan.batches)} chunks in {len(plan.batches)} batches")
 
-            for i, batch in enumerate(plan.batches, 1):
-                say(f"extract: batch {i}/{len(plan.batches)} ({len(batch)} chunks)")
+            workers = max(1, int(app.cfg.sleep.concurrency))
+
+            def _extract_one(idx: int, batch: list[Any]) -> tuple[list[Candidate], int, LLMError | None]:
+                say(f"extract: batch {idx}/{len(plan.batches)} ({len(batch)} chunks)")
                 try:
                     cands, dropped = extract_adaptive(app, batch, say)
+                    return cands, dropped, None
                 except LLMError as e:
-                    if is_outage(e):
-                        raise
-                    rep.errors.append(f"batch {i}: {e}")
-                    continue
-                rep.ungrounded_dropped += dropped
-                rep.candidates += len(cands)
-                for cand in cands:
-                    handle(cand)
-                app.index.mark_chunks_consolidated([c.id for c in batch])
-                rep.batches += 1
-                rep.chunks_read += len(batch)
+                    return [], 0, e
+
+            if workers > 1 and len(plan.batches) > 1:
+                # Extract in parallel windows while consolidating strictly in deterministic batch order.
+                for start in range(0, len(plan.batches), workers):
+                    window = plan.batches[start : start + workers]
+                    with ThreadPoolExecutor(max_workers=min(workers, len(window))) as pool:
+                        futures = [pool.submit(_extract_one, start + offset + 1, b) for offset, b in enumerate(window)]
+                        results = [f.result() for f in futures]
+                    for offset, (batch, (cands, dropped, err)) in enumerate(zip(window, results, strict=True)):
+                        if err is not None:
+                            if is_outage(err):
+                                raise err
+                            rep.errors.append(f"batch {start + offset + 1}: {err}")
+                            continue
+                        rep.ungrounded_dropped += dropped
+                        rep.candidates += len(cands)
+                        for cand in cands:
+                            handle(cand)
+                        app.index.mark_chunks_consolidated([c.id for c in batch])
+                        rep.batches += 1
+                        rep.chunks_read += len(batch)
+            else:
+                for i, batch in enumerate(plan.batches, 1):
+                    cands, dropped, err = _extract_one(i, batch)
+                    if err is not None:
+                        if is_outage(err):
+                            raise err
+                        rep.errors.append(f"batch {i}: {err}")
+                        continue
+                    rep.ungrounded_dropped += dropped
+                    rep.candidates += len(cands)
+                    for cand in cands:
+                        handle(cand)
+                    app.index.mark_chunks_consolidated([c.id for c in batch])
+                    rep.batches += 1
+                    rep.chunks_read += len(batch)
 
             signal_cands = candidates_from_signals(app, app.index.list_signals(status=SignalStatus.OPEN))
             for cand, sig in signal_cands:

@@ -235,6 +235,7 @@ class ChunkingConfig(BaseModel):
 class SleepConfig(BaseModel):
     batch_chunks: int = 4
     max_chunks_per_run: int = 200
+    concurrency: int = 1
     min_chunk_chars: int = 40
     similar_k: int = 6
     similarity_floor: float = 0.15
