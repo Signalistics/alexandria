@@ -351,7 +351,7 @@ def create_app(app: App) -> FastAPI:
         finally:
             scheduler.stop()
 
-    api = FastAPI(title=f"{app.cfg.name} — Alexandria Engine", version="0.1.0", lifespan=lifespan)
+    api = FastAPI(title=f"{app.cfg.name} — Alexandria Engine", version="0.1.1", lifespan=lifespan)
 
     def _enforce_csrf(request: Request) -> None:
         if _is_csrf_violation(request.method, request.headers, public_url=app.cfg.serve.public_url):

@@ -2,6 +2,31 @@
 
 All notable changes to Alexandria Engine are documented in this file.
 
+## [0.1.1] - 2026-12-06
+
+### Added
+- **Pauseable/Abandonable Background Job Runner & Catch-Up (`alexandria.jobs`):**
+  - Multi-wave **Catch-Up** mode drains large unconsolidated backlogs with intermediate waves skipping
+    brief/probe rebuilds, followed by one final pass for topic briefs and retention probes.
+  - Cooperative **Pause / Resume** and **Abandon Run** controls (`GET /api/jobs/current`,
+    `POST /api/jobs/{start,pause,abandon}`) that preserve completed batches cleanly.
+  - **Parallel Sleep extraction & probe generation** via `sleep.concurrency` (thread-safe `LLMRouter`)
+    while preserving deterministic consolidation order.
+- **Web UI Job Control Cluster & Admin Settings Page:**
+  - Renamed **Graph & Factory** nav tab to **Graph** and added a live Job Control Cluster with a
+    dual-mode **Stop** (pause) / **Start** (resume or start) button, **Abandon Run**, job mode
+    selector, and live polling progress bar.
+  - Added an admin-only **Settings** tab (`GET` / `PATCH /api/settings`) with live `/v1/models`
+    discovery, thinking-mode toggle, sleep/catch-up/schedule knobs, per-source `distill_policy`
+    editors, timestamped YAML backups, and instant live apply without restarting.
+- **Fast Policy Sync:** changing `distill_policy` updates `documents.distill_mode` and
+  `chunks.distill_mode` in place without re-chunking or re-embedding unchanged text.
+
+### Fixed
+- Disabled Uvicorn's default `proxy_headers=True` (`proxy_headers=False` in `alexandria serve`) so
+  `auth.mode: proxy` (`trusted_proxies`) always validates the real TCP peer IP instead of an
+  overwritten `X-Forwarded-For` header.
+
 ## [0.1.0] - 2026-12-06
 
 Initial public release of **Alexandria Engine** — a standalone, model-agnostic AI knowledge base,
