@@ -82,6 +82,8 @@ class Scheduler:
     def tick(self, now: datetime.datetime | None = None) -> dict[str, str | bool]:
         now = now or datetime.datetime.now().astimezone()
         ran: dict[str, str | bool] = {"wake": False, "sleep": False}
+        if self.app.jobs.is_active:
+            return ran
         if self.should_wake(now):
             try:
                 run_wake(self.app)

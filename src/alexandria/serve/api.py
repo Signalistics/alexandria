@@ -17,14 +17,18 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from ..auto import Scheduler
+from ..config import save_config
 from ..errors import AlexandriaError, AuthError, ForbiddenError
 from ..ingest.drops import save_drop
 from ..ingest.library import read_document_text
 from ..ingest.wake import run_wake
+from ..jobs import JobMode
+from ..llm.router import list_available_models
 from ..model import (
     EVERYONE,
     Caller,
     ChangeStatus,
+    DistillMode,
     SignalStatus,
     UnitKind,
     UnitStatus,
@@ -115,6 +119,55 @@ class EditUnitBody(BaseModel):
     title: str | None = None
     body: str | None = None
     note: str | None = None
+
+
+class StartJobBody(BaseModel):
+    mode: JobMode = "catchup"
+    max_chunks: int | None = Field(default=None, ge=1, le=5000)
+    wave_size: int | None = Field(default=None, ge=1, le=2000)
+    briefs_at_end: bool | None = None
+    rehearsal_at_end: bool | None = None
+
+
+class SettingsLLMUpdate(BaseModel):
+    fast: str | None = Field(default=None, min_length=1, max_length=200)
+    strong: str | None = Field(default=None, min_length=1, max_length=200)
+    answer: str | None = Field(default=None, min_length=1, max_length=200)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    max_tokens: int | None = Field(default=None, ge=256, le=32768)
+    enable_thinking: bool | None = None
+
+
+class SettingsSleepUpdate(BaseModel):
+    batch_chunks: int | None = Field(default=None, ge=1, le=64)
+    max_chunks_per_run: int | None = Field(default=None, ge=1, le=5000)
+    concurrency: int | None = Field(default=None, ge=1, le=16)
+    catchup_wave_size: int | None = Field(default=None, ge=1, le=2000)
+    catchup_briefs_at_end: bool | None = None
+    catchup_rehearsal_at_end: bool | None = None
+    probe_sample: int | None = Field(default=None, ge=0, le=100)
+
+
+class SettingsAutoUpdate(BaseModel):
+    enabled: bool | None = None
+    ingest_every_minutes: int | None = Field(default=None, ge=1, le=1440)
+    sleep_at: str | None = Field(default=None, max_length=16)
+    sleep_when_buffer: int | None = Field(default=None, ge=0, le=100000)
+    sleep_when_flags: int | None = Field(default=None, ge=0, le=1000)
+    min_minutes_between_sleeps: int | None = Field(default=None, ge=1, le=1440)
+
+
+class SettingsSourceUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    distill: bool | None = None
+    distill_policy: dict[str, DistillMode] | None = None
+
+
+class SettingsUpdateBody(BaseModel):
+    llm: SettingsLLMUpdate | None = None
+    sleep: SettingsSleepUpdate | None = None
+    auto: SettingsAutoUpdate | None = None
+    sources: list[SettingsSourceUpdate] | None = None
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -912,6 +965,199 @@ def create_app(app: App) -> FastAPI:
             "llm_usage": app.index.llm_usage_summary(),
             "answers": app.index.answer_stats(),
             "auto_applied": auto_applied,
+            "job": app.jobs.snapshot(),
+        }
+
+    # -- background job control (Pause / Resume / Abandon / Catch-Up) -------------------------
+
+    @api.get("/api/jobs/current")
+    def job_current_endpoint(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
+        return app.jobs.snapshot()
+
+    @api.post("/api/jobs/start")
+    def job_start_endpoint(
+        body: StartJobBody | None = None,
+        caller: Caller = Depends(require_admin),
+    ) -> dict[str, Any]:
+        payload = body or StartJobBody()
+        app.index.log_call(caller.name, f"api:job_start:{payload.mode}")
+        return app.jobs.start_or_resume(
+            mode=payload.mode,
+            max_chunks=payload.max_chunks,
+            wave_size=payload.wave_size,
+            briefs_at_end=payload.briefs_at_end,
+            rehearsal_at_end=payload.rehearsal_at_end,
+        )
+
+    @api.post("/api/jobs/pause")
+    def job_pause_endpoint(caller: Caller = Depends(require_admin)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:job_pause")
+        return app.jobs.pause()
+
+    @api.post("/api/jobs/abandon")
+    def job_abandon_endpoint(caller: Caller = Depends(require_admin)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:job_abandon")
+        return app.jobs.abandon()
+
+    # -- live admin settings ------------------------------------------------------------------
+
+    def _serialize_settings(*, discover_models: bool = True) -> dict[str, Any]:
+        llm = app.cfg.llm
+        ctk = llm.extra_body.get("chat_template_kwargs")
+        enable_thinking = bool(ctk.get("enable_thinking", llm.think)) if isinstance(ctk, dict) else bool(llm.think)
+
+        def _model_str(role: str) -> str:
+            spec = llm.models.get(role, "")
+            return spec.id if hasattr(spec, "id") else str(spec)
+
+        return {
+            "config_path": str(app.cfg.config_path) if app.cfg.config_path else None,
+            "llm": {
+                "base_url": llm.base_url,
+                "models": {
+                    "fast": _model_str("fast"),
+                    "strong": _model_str("strong"),
+                    "answer": _model_str("answer"),
+                },
+                "temperature": llm.temperature,
+                "max_tokens": llm.max_tokens,
+                "enable_thinking": enable_thinking,
+                "available_models": list_available_models(llm) if discover_models else [],
+            },
+            "sleep": {
+                "batch_chunks": app.cfg.sleep.batch_chunks,
+                "max_chunks_per_run": app.cfg.sleep.max_chunks_per_run,
+                "concurrency": app.cfg.sleep.concurrency,
+                "catchup_wave_size": app.cfg.sleep.catchup_wave_size,
+                "catchup_briefs_at_end": app.cfg.sleep.catchup_briefs_at_end,
+                "catchup_rehearsal_at_end": app.cfg.sleep.catchup_rehearsal_at_end,
+                "probe_sample": app.cfg.sleep.probe_sample,
+                "retention_drop_threshold": app.cfg.sleep.retention_drop_threshold,
+            },
+            "auto": {
+                "enabled": app.cfg.auto.enabled,
+                "ingest_every_minutes": app.cfg.auto.ingest_every_minutes,
+                "sleep_at": app.cfg.auto.sleep_at or "",
+                "sleep_when_buffer": app.cfg.auto.sleep_when_buffer,
+                "sleep_when_flags": app.cfg.auto.sleep_when_flags,
+                "min_minutes_between_sleeps": app.cfg.auto.min_minutes_between_sleeps,
+            },
+            "sources": [
+                {
+                    "name": s.name,
+                    "type": s.type,
+                    "acl": list(s.acl),
+                    "distill": s.distill,
+                    "distill_policy": {k: v.value for k, v in s.distill_policy.items()},
+                }
+                for s in app.cfg.sources
+            ],
+        }
+
+    @api.get("/api/settings")
+    def get_settings_endpoint(caller: Caller = Depends(require_admin)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:get_settings")
+        return _serialize_settings(discover_models=True)
+
+    @api.patch("/api/settings")
+    def update_settings_endpoint(
+        body: SettingsUpdateBody,
+        caller: Caller = Depends(require_admin),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:update_settings")
+        llm_changed = False
+        policy_changed = False
+
+        if body.llm is not None:
+            for role in ("fast", "strong", "answer"):
+                val = getattr(body.llm, role)
+                if val is not None:
+                    app.cfg.llm.models[role] = val.strip()
+                    llm_changed = True
+            if body.llm.temperature is not None:
+                app.cfg.llm.temperature = body.llm.temperature
+                llm_changed = True
+            if body.llm.max_tokens is not None:
+                app.cfg.llm.max_tokens = body.llm.max_tokens
+                llm_changed = True
+            if body.llm.enable_thinking is not None:
+                app.cfg.llm.think = body.llm.enable_thinking
+                ctk = dict(app.cfg.llm.extra_body.get("chat_template_kwargs") or {})
+                ctk["enable_thinking"] = body.llm.enable_thinking
+                app.cfg.llm.extra_body["chat_template_kwargs"] = ctk
+                llm_changed = True
+
+        if body.sleep is not None:
+            for field_name in (
+                "batch_chunks",
+                "max_chunks_per_run",
+                "concurrency",
+                "catchup_wave_size",
+                "catchup_briefs_at_end",
+                "catchup_rehearsal_at_end",
+                "probe_sample",
+            ):
+                val = getattr(body.sleep, field_name)
+                if val is not None:
+                    setattr(app.cfg.sleep, field_name, val)
+
+        if body.auto is not None:
+            if body.auto.sleep_at is not None:
+                raw_hhmm = body.auto.sleep_at.strip()
+                if raw_hhmm:
+                    parts = raw_hhmm.split(":")
+                    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+                        raise HTTPException(status_code=400, detail="sleep_at must be HH:MM (24h) or empty")
+                    h, m = int(parts[0]), int(parts[1])
+                    if not (0 <= h <= 23 and 0 <= m <= 59):
+                        raise HTTPException(status_code=400, detail="sleep_at must be valid 24h HH:MM")
+                    app.cfg.auto.sleep_at = f"{h:02d}:{m:02d}"
+                else:
+                    app.cfg.auto.sleep_at = None
+            for field_name in (
+                "enabled",
+                "ingest_every_minutes",
+                "sleep_when_buffer",
+                "sleep_when_flags",
+                "min_minutes_between_sleeps",
+            ):
+                val = getattr(body.auto, field_name)
+                if val is not None:
+                    setattr(app.cfg.auto, field_name, val)
+
+        if body.sources is not None:
+            by_name = {s.name: s for s in app.cfg.sources}
+            for upd in body.sources:
+                src = by_name.get(upd.name)
+                if src is None:
+                    raise HTTPException(status_code=400, detail=f"unknown source: {upd.name!r}")
+                if upd.distill is not None and upd.distill != src.distill:
+                    src.distill = upd.distill
+                    policy_changed = True
+                if upd.distill_policy is not None and upd.distill_policy != src.distill_policy:
+                    src.distill_policy = dict(upd.distill_policy)
+                    policy_changed = True
+
+        if llm_changed:
+            app.reload_llm()
+
+        persisted = False
+        if app.cfg.config_path is not None:
+            save_config(app.cfg)
+            persisted = True
+
+        # If distill policies changed and no job is active, trigger a fast metadata-only wake sync!
+        wake_triggered = False
+        if policy_changed and not app.jobs.is_active:
+            app.jobs.start_or_resume(mode="wake")
+            wake_triggered = True
+
+        return {
+            "saved": True,
+            "persisted": persisted,
+            "policy_changed": policy_changed,
+            "wake_triggered": wake_triggered,
+            "settings": _serialize_settings(discover_models=False),
         }
 
     @api.get("/api/experts")

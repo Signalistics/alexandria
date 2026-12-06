@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import fnmatch
 import os
 from pathlib import Path
@@ -236,6 +237,9 @@ class SleepConfig(BaseModel):
     batch_chunks: int = 4
     max_chunks_per_run: int = 200
     concurrency: int = 1
+    catchup_wave_size: int = 400
+    catchup_briefs_at_end: bool = True
+    catchup_rehearsal_at_end: bool = True
     min_chunk_chars: int = 40
     similar_k: int = 6
     similarity_floor: float = 0.15
@@ -294,6 +298,7 @@ class Config(BaseModel):
 
     # Set at load time so relative paths resolve against the config file directory.
     config_dir: Path = Field(default_factory=Path.cwd, exclude=True)
+    config_path: Path | None = Field(default=None, exclude=True)
 
     def resolve_path(self, raw: str) -> Path:
         p = Path(os.path.expanduser(raw))
@@ -319,7 +324,26 @@ def load_config(path: Path) -> Config:
     except Exception as e:
         raise ConfigError(f"invalid configuration in {path}: {e}") from e
     cfg.config_dir = path.parent
+    cfg.config_path = path
     return cfg
+
+
+def save_config(cfg: Config, path: Path | None = None) -> Path:
+    """Persist `cfg` to YAML atomically after creating a timestamped backup of the previous file."""
+    target = (path or cfg.config_path or (cfg.config_dir / "alexandria.yaml")).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = target.with_name(f"{target.name}.bak-{ts}")
+        if not backup.exists():
+            backup.write_text(target.read_text(encoding="utf-8"), encoding="utf-8")
+    data = cfg.model_dump(mode="json", exclude_none=True)
+    tmp = target.with_name(f".{target.name}.tmp")
+    tmp.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    os.replace(tmp, target)
+    cfg.config_path = target
+    cfg.config_dir = target.parent
+    return target
 
 
 def default_config_yaml(name: str = "Alexandria", vault_path: str = "./vault") -> str:

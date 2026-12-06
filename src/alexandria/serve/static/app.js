@@ -12,6 +12,9 @@
     unitsCache: [],
     inboxData: null,
     factoryData: null,
+    jobState: null,
+    jobPollTimer: null,
+    settingsData: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -165,6 +168,8 @@
     });
     if (!isReviewer() && state.activeTab === "inbox") {
       switchTab("search");
+    } else if (!isAdmin() && state.activeTab === "settings") {
+      switchTab("search");
     } else {
       switchTab(state.activeTab);
     }
@@ -218,6 +223,7 @@
     if (name === "documents") loadDocuments();
     if (name === "knowledge") loadKnowledge();
     if (name === "factory") loadGraphAndFactory();
+    if (name === "settings") loadSettings();
   }
 
   function switchSubtab(name) {
@@ -738,7 +744,201 @@
               .join("")}</tbody></table>`
           : '<p class="muted small">No LLM usage recorded yet.</p>') +
         (callers ? `<p class="muted small" style="margin-top:10px;">Active callers: <span class="mono">${esc(callers)}</span></p>` : "");
+
+      if (f.job) {
+        renderJobControl(f.job);
+      }
     } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  /* ---- Job Control Cluster (Pause / Resume / Abandon / Live Progress) ---- */
+
+  function renderJobControl(job) {
+    if (!job || !isAdmin()) return;
+    const prevState = state.jobState ? state.jobState.state : null;
+    const prevWave = state.jobState ? state.jobState.wave : 0;
+    state.jobState = job;
+
+    const st = job.state || "idle";
+    const badge = $("job-state-badge");
+    badge.textContent = st;
+    badge.className = "badge " + (st === "running" ? "badge-teal" : st === "paused" ? "badge-accent" : st === "abandoning" ? "badge-danger" : "");
+
+    $("job-stage-label").textContent =
+      job.kind && st !== "idle"
+        ? `${job.kind}${job.wave ? ` · wave ${job.wave}` : ""} · ${job.stage || ""}`
+        : job.last_status
+          ? `last: ${job.last_status}`
+          : "";
+
+    const toggleBtn = $("job-toggle-btn");
+    const abandonBtn = $("job-abandon-btn");
+    const modeSel = $("job-mode-select");
+
+    if (st === "running") {
+      toggleBtn.textContent = "Stop";
+      toggleBtn.title = "Pause the current run after the active batch (resumable with Start)";
+      toggleBtn.className = "btn btn-accent";
+      toggleBtn.disabled = false;
+      abandonBtn.classList.remove("hidden");
+      abandonBtn.disabled = false;
+      modeSel.disabled = true;
+    } else if (st === "paused") {
+      toggleBtn.textContent = "Start";
+      toggleBtn.title = "Resume the paused run";
+      toggleBtn.className = "btn btn-primary";
+      toggleBtn.disabled = false;
+      abandonBtn.classList.remove("hidden");
+      abandonBtn.disabled = false;
+      modeSel.disabled = true;
+    } else if (st === "abandoning") {
+      toggleBtn.textContent = "Stopping…";
+      toggleBtn.className = "btn btn-subtle";
+      toggleBtn.disabled = true;
+      abandonBtn.classList.remove("hidden");
+      abandonBtn.disabled = true;
+      modeSel.disabled = true;
+    } else {
+      toggleBtn.textContent = "Start";
+      toggleBtn.title = "Start the selected background job";
+      toggleBtn.className = "btn btn-primary";
+      toggleBtn.disabled = false;
+      abandonBtn.classList.add("hidden");
+      modeSel.disabled = false;
+    }
+
+    const pct = Math.max(0, Math.min(100, Number(job.percent || 0)));
+    const bar = $("job-progress-bar");
+    const fill = $("job-progress-fill");
+    bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+    fill.style.width = `${st === "running" && pct < 2 ? 2 : pct}%`;
+    fill.className = `progress-fill ${st}`;
+
+    $("job-message").textContent = job.message || "Idle";
+    const parts = [];
+    if (job.chunks_total > 0) {
+      parts.push(`${job.chunks_done}/${job.chunks_total} chunks (${pct.toFixed(1)}%)`);
+    } else if (job.chunks_done > 0) {
+      parts.push(`${job.chunks_done} chunks`);
+    }
+    if (job.applied || job.pending) {
+      parts.push(`${job.applied} applied / ${job.pending} pending`);
+    }
+    if (job.remaining_unconsolidated != null) {
+      parts.push(`${job.remaining_unconsolidated} left in queue`);
+    }
+    $("job-counts").textContent = parts.join(" · ");
+
+    if (st === "running" || st === "paused" || st === "abandoning") {
+      startJobPolling();
+    } else {
+      stopJobPolling();
+      if (prevState && prevState !== "idle") {
+        loadFactory();
+        loadInboxBadge();
+        loadSubjects();
+      }
+    }
+    if (prevWave && job.wave && job.wave > prevWave && state.activeTab === "factory") {
+      loadFactory();
+    }
+  }
+
+  function startJobPolling() {
+    if (state.jobPollTimer) return;
+    state.jobPollTimer = setInterval(async () => {
+      if (!isAdmin() || state.activeTab !== "factory") return;
+      try {
+        const job = await apiFetch("/api/jobs/current");
+        renderJobControl(job);
+      } catch {
+        // ignore transient poll error
+      }
+    }, 2000);
+  }
+
+  function stopJobPolling() {
+    if (state.jobPollTimer) {
+      clearInterval(state.jobPollTimer);
+      state.jobPollTimer = null;
+    }
+  }
+
+  /* ---- Tab 6: Settings (Admin) ---- */
+
+  const VAULT_BUCKETS = ["reference", "records", "plans", "inbox", "other"];
+
+  async function loadSettings() {
+    if (!isAdmin()) return;
+    $("settings-feedback").textContent = "Loading settings…";
+    try {
+      const s = await apiFetch("/api/settings");
+      state.settingsData = s;
+      $("settings-config-path").textContent = s.config_path ? `Config file: ${s.config_path}` : "In-memory config";
+      $("settings-llm-base").textContent = `Endpoint: ${s.llm.base_url}`;
+
+      const dl = $("available-models-list");
+      const avail = s.llm.available_models || [];
+      dl.innerHTML = avail.map((m) => `<option value="${esc(m)}"></option>`).join("");
+
+      $("set-model-fast").value = s.llm.models.fast || "";
+      $("set-model-strong").value = s.llm.models.strong || "";
+      $("set-model-answer").value = s.llm.models.answer || "";
+      $("set-llm-temp").value = s.llm.temperature ?? 0.1;
+      $("set-llm-max-tokens").value = s.llm.max_tokens ?? 4096;
+      $("set-llm-thinking").checked = Boolean(s.llm.enable_thinking);
+
+      $("set-sleep-batch").value = s.sleep.batch_chunks ?? 4;
+      $("set-sleep-concurrency").value = s.sleep.concurrency ?? 1;
+      $("set-sleep-max").value = s.sleep.max_chunks_per_run ?? 200;
+      $("set-catchup-wave").value = s.sleep.catchup_wave_size ?? 400;
+      $("set-sleep-probes").value = s.sleep.probe_sample ?? 10;
+      $("set-catchup-briefs").checked = Boolean(s.sleep.catchup_briefs_at_end);
+      $("set-catchup-rehearsal").checked = Boolean(s.sleep.catchup_rehearsal_at_end);
+
+      $("set-auto-enabled").checked = Boolean(s.auto.enabled);
+      $("set-auto-ingest").value = s.auto.ingest_every_minutes ?? 10;
+      $("set-auto-sleep-at").value = s.auto.sleep_at || "";
+      $("set-auto-buffer").value = s.auto.sleep_when_buffer ?? 0;
+      $("set-auto-flags").value = s.auto.sleep_when_flags ?? 3;
+      $("set-auto-gap").value = s.auto.min_minutes_between_sleeps ?? 60;
+
+      const srcBox = $("settings-sources-list");
+      srcBox.innerHTML = (s.sources || [])
+        .map((src) => {
+          const isVault = src.type === "vault";
+          const policy = src.distill_policy || {};
+          const bucketSelects = isVault
+            ? `<div class="policy-grid">${VAULT_BUCKETS.map((b) => {
+                const cur = policy[b] || (b === "reference" || b === "records" ? "auto" : "review");
+                return `<label>${esc(b)}
+                  <select class="src-policy-sel" data-source="${esc(src.name)}" data-bucket="${esc(b)}">
+                    <option value="auto"${cur === "auto" ? " selected" : ""}>auto</option>
+                    <option value="review"${cur === "review" ? " selected" : ""}>review</option>
+                    <option value="skip"${cur === "skip" ? " selected" : ""}>skip</option>
+                  </select>
+                </label>`;
+              }).join("")}</div>`
+            : "";
+          return `<div class="settings-source-row" data-source-name="${esc(src.name)}">
+            <div class="settings-source-head">
+              <div><strong>${esc(src.name)}</strong> <span class="badge">${esc(src.type)}</span> <span class="muted mono small">${esc((src.acl || []).join(", "))}</span></div>
+              <label class="facet checkbox-facet">
+                <input type="checkbox" class="src-distill-chk" data-source="${esc(src.name)}"${src.distill ? " checked" : ""} /> Distill
+              </label>
+            </div>
+            ${bucketSelects}
+          </div>`;
+        })
+        .join("");
+
+      $("settings-feedback").textContent = avail.length
+        ? `Loaded live models from provider: ${avail.join(", ")}`
+        : "Settings loaded.";
+    } catch (e) {
+      $("settings-feedback").textContent = `Error: ${e.message}`;
       showToast(e.message);
     }
   }
@@ -903,11 +1103,14 @@
 
     $("logout-btn").addEventListener("click", async () => {
       await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+      stopJobPolling();
       state.caller = null;
       state.docsCache = [];
       state.unitsCache = [];
       state.inboxData = null;
       state.factoryData = null;
+      state.jobState = null;
+      state.settingsData = null;
       closeDrawer();
       $("drop-modal").classList.add("hidden");
       $("flag-modal").classList.add("hidden");
@@ -1038,26 +1241,124 @@
 
     // Factory actions
     $("run-wake-btn").addEventListener("click", async () => {
-      $("factory-op-output").textContent = "Running wake ingest…";
+      $("factory-op-output").textContent = "Starting wake ingest…";
       try {
-        const rep = await apiFetch("/api/ingest", { method: "POST" });
-        $("factory-op-output").textContent = `Wake done: +${rep.docs_added} added, ~${rep.docs_updated} updated, =${rep.docs_unchanged} unchanged, -${rep.docs_deleted} deleted`;
-        loadSubjects();
-        loadFactory();
+        const job = await apiFetch("/api/jobs/start", {
+          method: "POST",
+          body: JSON.stringify({ mode: "wake" }),
+        });
+        renderJobControl(job);
+        $("factory-op-output").textContent = "Wake ingest started in background.";
       } catch (err) {
         $("factory-op-output").textContent = `Wake error: ${err.message}`;
       }
     });
 
     $("run-sleep-btn").addEventListener("click", async () => {
-      $("factory-op-output").textContent = "Running sleep curation cycle…";
+      $("factory-op-output").textContent = "Starting sleep cycle…";
       try {
-        const rep = await apiFetch("/api/sleep", { method: "POST" });
-        $("factory-op-output").textContent = `Sleep ${rep.run_id}: ${rep.chunks_read} chunks -> ${rep.applied} applied, ${rep.pending} pending review`;
-        loadInboxBadge();
-        loadFactory();
+        const job = await apiFetch("/api/jobs/start", {
+          method: "POST",
+          body: JSON.stringify({ mode: "sleep" }),
+        });
+        renderJobControl(job);
+        $("factory-op-output").textContent = "Sleep cycle started in background.";
       } catch (err) {
         $("factory-op-output").textContent = `Sleep error: ${err.message}`;
+      }
+    });
+
+    $("job-toggle-btn").addEventListener("click", async () => {
+      const curState = state.jobState ? state.jobState.state : "idle";
+      try {
+        if (curState === "running") {
+          const job = await apiFetch("/api/jobs/pause", { method: "POST" });
+          renderJobControl(job);
+          showToast("Pausing job after active batch…");
+        } else {
+          const mode = $("job-mode-select").value || "catchup";
+          const job = await apiFetch("/api/jobs/start", {
+            method: "POST",
+            body: JSON.stringify({ mode }),
+          });
+          renderJobControl(job);
+          showToast(curState === "paused" ? "Resumed job" : `Started ${mode} job`);
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("job-abandon-btn").addEventListener("click", async () => {
+      try {
+        const job = await apiFetch("/api/jobs/abandon", { method: "POST" });
+        renderJobControl(job);
+        showToast("Abandoning run (completed batches preserved)…");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("reload-settings-btn").addEventListener("click", loadSettings);
+
+    $("settings-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("settings-feedback").textContent = "Saving settings…";
+      const sources = [];
+      document.querySelectorAll(".settings-source-row").forEach((row) => {
+        const name = row.dataset.sourceName;
+        const chk = row.querySelector(".src-distill-chk");
+        const policy = {};
+        row.querySelectorAll(".src-policy-sel").forEach((sel) => {
+          policy[sel.dataset.bucket] = sel.value;
+        });
+        const entry = { name, distill: Boolean(chk && chk.checked) };
+        if (Object.keys(policy).length > 0) {
+          entry.distill_policy = policy;
+        }
+        sources.push(entry);
+      });
+
+      const payload = {
+        llm: {
+          fast: $("set-model-fast").value.trim(),
+          strong: $("set-model-strong").value.trim(),
+          answer: $("set-model-answer").value.trim(),
+          temperature: Number($("set-llm-temp").value),
+          max_tokens: Number($("set-llm-max-tokens").value),
+          enable_thinking: Boolean($("set-llm-thinking").checked),
+        },
+        sleep: {
+          batch_chunks: Number($("set-sleep-batch").value),
+          concurrency: Number($("set-sleep-concurrency").value),
+          max_chunks_per_run: Number($("set-sleep-max").value),
+          catchup_wave_size: Number($("set-catchup-wave").value),
+          probe_sample: Number($("set-sleep-probes").value),
+          catchup_briefs_at_end: Boolean($("set-catchup-briefs").checked),
+          catchup_rehearsal_at_end: Boolean($("set-catchup-rehearsal").checked),
+        },
+        auto: {
+          enabled: Boolean($("set-auto-enabled").checked),
+          ingest_every_minutes: Number($("set-auto-ingest").value),
+          sleep_at: $("set-auto-sleep-at").value.trim(),
+          sleep_when_buffer: Number($("set-auto-buffer").value),
+          sleep_when_flags: Number($("set-auto-flags").value),
+          min_minutes_between_sleeps: Number($("set-auto-gap").value),
+        },
+        sources,
+      };
+
+      try {
+        const res = await apiFetch("/api/settings", {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        });
+        const suffix = res.wake_triggered ? " Fast policy sync started." : "";
+        $("settings-feedback").textContent = `Settings saved & applied live.${suffix}`;
+        showToast("Settings saved!");
+      } catch (err) {
+        $("settings-feedback").textContent = `Save failed: ${err.message}`;
+        showToast(err.message);
       }
     });
 

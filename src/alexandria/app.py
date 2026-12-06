@@ -10,6 +10,7 @@ from typing import Any
 
 from .config import Config, load_config
 from .errors import StoreError
+from .jobs import JobManager
 from .llm.router import LLM, LLMRouter
 from .model import Caller, KnowledgeUnit, LintIssue
 from .security.acl import visible
@@ -51,8 +52,16 @@ class App:
         self.llm: LLM = llm or LLMRouter(cfg.llm, index=self.index)
         self.auth = AuthResolver(cfg.auth)
         self._lock_path = self.data_dir / "alexandria.lock"
+        self.jobs = JobManager(self)
+
+    def reload_llm(self) -> None:
+        """Rebuild the live LLMRouter after config edits without touching injected test stubs."""
+        if isinstance(self.llm, LLMRouter):
+            self.llm.close()
+            self.llm = LLMRouter(self.cfg.llm, index=self.index)
 
     def close(self) -> None:
+        self.jobs.shutdown()
         for comp in (self.llm, self.embedder, self.reranker):
             close_fn = getattr(comp, "close", None)
             if callable(close_fn):

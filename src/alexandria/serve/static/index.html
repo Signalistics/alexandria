@@ -31,7 +31,8 @@
         </button>
         <button class="nav-tab" data-tab="documents" role="tab" aria-selected="false">Documents</button>
         <button class="nav-tab" data-tab="knowledge" role="tab" aria-selected="false">Knowledge</button>
-        <button class="nav-tab" data-tab="factory" role="tab" aria-selected="false">Graph &amp; Factory</button>
+        <button class="nav-tab" data-tab="factory" role="tab" aria-selected="false">Graph</button>
+        <button class="nav-tab admin-only hidden" data-tab="settings" role="tab" aria-selected="false">Settings</button>
       </nav>
     </div>
     <div class="topbar-right">
@@ -151,8 +152,34 @@
       <div id="ku-list" class="card-grid"></div>
     </section>
 
-    <!-- TAB 5: GRAPH & FACTORY -->
+    <!-- TAB 5: GRAPH -->
     <section id="tab-factory" class="tab-panel hidden">
+      <div id="job-control-card" class="card job-cluster admin-only hidden">
+        <div class="job-top-row">
+          <div class="job-title-group">
+            <h2>Distillation &amp; Sync Job</h2>
+            <span id="job-state-badge" class="badge">idle</span>
+            <span id="job-stage-label" class="muted mono small"></span>
+          </div>
+          <div class="row-gap wrap">
+            <select id="job-mode-select" aria-label="Job mode">
+              <option value="catchup">Catch-Up (drain backlog)</option>
+              <option value="sleep">Single Sleep pass</option>
+              <option value="wake">Wake Ingest sync</option>
+            </select>
+            <button id="job-toggle-btn" type="button" class="btn btn-accent">Stop</button>
+            <button id="job-abandon-btn" type="button" class="btn btn-danger btn-sm hidden">Abandon Run</button>
+          </div>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="job-progress-bar">
+          <div id="job-progress-fill" class="progress-fill" style="width:0%"></div>
+        </div>
+        <div class="job-meta-row">
+          <span id="job-message" class="small">Idle — ready to run.</span>
+          <span id="job-counts" class="muted mono small"></span>
+        </div>
+      </div>
+
       <div class="card graph-card">
         <div class="card-header">
           <div>
@@ -213,6 +240,110 @@
           <pre id="bisect-output" class="code-box hidden"></pre>
         </div>
       </div>
+    </section>
+
+    <!-- TAB 6: SETTINGS (ADMIN) -->
+    <section id="tab-settings" class="tab-panel hidden">
+      <div class="section-toolbar">
+        <div>
+          <h2>Engine Settings</h2>
+          <span id="settings-config-path" class="muted mono small"></span>
+        </div>
+        <div class="spacer"></div>
+        <button id="reload-settings-btn" type="button" class="btn btn-subtle btn-sm">Reload</button>
+        <button id="save-settings-btn" type="submit" form="settings-form" class="btn btn-primary">Save Settings</button>
+      </div>
+      <div id="settings-feedback" class="small muted" style="margin-bottom:10px;"></div>
+
+      <form id="settings-form" class="settings-grid">
+        <datalist id="available-models-list"></datalist>
+
+        <div class="card">
+          <h3>Models &amp; Inference</h3>
+          <p id="settings-llm-base" class="muted mono small"></p>
+          <label class="field-label">Fast model (extract, briefs, probes)
+            <input id="set-model-fast" list="available-models-list" placeholder="e.g. qwen4-35b" required />
+          </label>
+          <label class="field-label">Strong model (consolidate / merge / supersede)
+            <input id="set-model-strong" list="available-models-list" placeholder="e.g. qwen4-35b" required />
+          </label>
+          <label class="field-label">Answer model (Ask AI)
+            <input id="set-model-answer" list="available-models-list" placeholder="e.g. qwen4-35b" required />
+          </label>
+          <div class="two-col">
+            <label class="field-label">Temperature
+              <input id="set-llm-temp" type="number" step="0.05" min="0" max="2" />
+            </label>
+            <label class="field-label">Max tokens
+              <input id="set-llm-max-tokens" type="number" step="256" min="256" max="32768" />
+            </label>
+          </div>
+          <label class="facet checkbox-facet" style="margin-top:8px;">
+            <input id="set-llm-thinking" type="checkbox" /> Enable thinking mode (slower; off recommended for Sleep JSON)
+          </label>
+        </div>
+
+        <div class="card">
+          <h3>Sleep &amp; Catch-Up</h3>
+          <div class="two-col">
+            <label class="field-label">Batch chunks per extract call
+              <input id="set-sleep-batch" type="number" min="1" max="64" />
+            </label>
+            <label class="field-label">Parallel workers (concurrency)
+              <input id="set-sleep-concurrency" type="number" min="1" max="16" />
+            </label>
+          </div>
+          <div class="two-col">
+            <label class="field-label">Max chunks per nightly sleep
+              <input id="set-sleep-max" type="number" min="1" max="5000" />
+            </label>
+            <label class="field-label">Catch-Up wave size (chunks)
+              <input id="set-catchup-wave" type="number" min="1" max="2000" />
+            </label>
+          </div>
+          <label class="field-label">Retention probe sample size
+            <input id="set-sleep-probes" type="number" min="0" max="100" />
+          </label>
+          <label class="facet checkbox-facet" style="margin-top:8px;">
+            <input id="set-catchup-briefs" type="checkbox" /> Rebuild topic briefs at end of Catch-Up
+          </label>
+          <label class="facet checkbox-facet" style="margin-top:6px;">
+            <input id="set-catchup-rehearsal" type="checkbox" /> Run rehearsal probes at end of Catch-Up
+          </label>
+        </div>
+
+        <div class="card">
+          <h3>Automatic Schedule</h3>
+          <label class="facet checkbox-facet" style="margin-bottom:8px;">
+            <input id="set-auto-enabled" type="checkbox" /> Background scheduler enabled
+          </label>
+          <div class="two-col">
+            <label class="field-label">Wake sync every (minutes)
+              <input id="set-auto-ingest" type="number" min="1" max="1440" />
+            </label>
+            <label class="field-label">Nightly sleep at (HH:MM, blank = off)
+              <input id="set-auto-sleep-at" type="text" placeholder="02:30" />
+            </label>
+          </div>
+          <div class="two-col">
+            <label class="field-label">Auto-sleep when buffer &ge; (0 = off)
+              <input id="set-auto-buffer" type="number" min="0" max="100000" />
+            </label>
+            <label class="field-label">Auto-sleep when flags &ge;
+              <input id="set-auto-flags" type="number" min="0" max="1000" />
+            </label>
+          </div>
+          <label class="field-label">Min minutes between auto-sleeps
+            <input id="set-auto-gap" type="number" min="1" max="1440" />
+          </label>
+        </div>
+
+        <div class="card">
+          <h3>Source Distill Policies</h3>
+          <p class="muted small">Skipped buckets remain 100% searchable in Search &amp; Ask — they just skip LLM distillation.</p>
+          <div id="settings-sources-list"></div>
+        </div>
+      </form>
     </section>
   </main>
 

@@ -409,6 +409,49 @@ class Index:
                     out[str(r["id"])] = json.loads(r["acl"])
         return out
 
+    def update_doc_distill_mode_if_text_unchanged(self, doc: RawDocument) -> bool:
+        """Fast-path update when only `distill_mode` changed — avoids re-chunking & re-embedding."""
+        with self.tx() as conn:
+            row = conn.execute(
+                """
+                SELECT title, text, subject, topic, bucket, doc_kind, doc_status, superseded_by,
+                       supersedes, review_after, contested, author, effective_date, acl, trust,
+                       front_matter, distill_mode
+                FROM documents WHERE id=? AND deleted=0
+                """,
+                (doc.id,),
+            ).fetchone()
+            if row is None:
+                return False
+            if (
+                str(row["title"]) != doc.title
+                or str(row["text"]) != doc.text
+                or str(row["subject"]) != doc.subject
+                or row["topic"] != doc.topic
+                or str(row["bucket"]) != doc.bucket
+                or row["doc_kind"] != doc.doc_kind
+                or row["doc_status"] != doc.doc_status
+                or row["superseded_by"] != doc.superseded_by
+                or row["supersedes"] != doc.supersedes
+                or row["review_after"] != doc.review_after
+                or bool(row["contested"]) != doc.contested
+                or row["author"] != doc.author
+                or row["effective_date"] != (doc.effective_date.isoformat() if doc.effective_date else None)
+                or sorted(json.loads(row["acl"])) != sorted(doc.acl)
+                or str(row["trust"]) != doc.trust.value
+                or json.loads(row["front_matter"]) != json.loads(json.dumps(doc.front_matter, default=str))
+            ):
+                return False
+            conn.execute(
+                "UPDATE documents SET distill_mode=?, content_hash=?, ingested_at=? WHERE id=?",
+                (doc.distill_mode.value, doc.content_hash, utcnow().isoformat(), doc.id),
+            )
+            conn.execute(
+                "UPDATE chunks SET distill_mode=? WHERE doc_id=?",
+                (doc.distill_mode.value, doc.id),
+            )
+            return True
+
     def upsert_document(self, doc: RawDocument) -> None:
         with self.tx() as conn:
             conn.execute(

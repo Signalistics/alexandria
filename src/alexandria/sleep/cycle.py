@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..errors import LLMError, ReviewError
+from ..jobs import JobAborted, JobControl
 from ..llm.router import is_outage
 from ..model import Candidate, Change, ChangeStatus, Op, SignalStatus, UnitStatus, new_id
 from .anticipate import promote, refresh_briefs
@@ -59,6 +60,8 @@ def run_sleep(
     briefs: bool = True,
     rehearsal: bool = True,
     progress: Progress | None = None,
+    control: JobControl | None = None,
+    cumulative_progress: bool = False,
 ) -> SleepReport:
     """Run one complete sleep curation pass under the App OS file lock."""
     say = progress or (lambda _m: None)
@@ -73,16 +76,21 @@ def run_sleep(
         touched_subjects: set[str] = set()
         touched_units: set[str] = set()
 
-        def handle(cand: Candidate) -> None:
+        def handle(cand: Candidate) -> tuple[int, int]:
+            if control is not None:
+                control.check_pause_or_abort()
             change: Change = cons.decide(cand)
             change.needs_review = needs_review(app, change, regression_open)
             ops_counter[change.op.value] += 1
+            applied_d = 0
+            pending_d = 0
             if change.op == Op.NOOP:
                 change.status = ChangeStatus.APPLIED
                 app.index.save_change(change)
             elif change.needs_review:
                 app.index.save_change(change)
                 rep.pending += 1
+                pending_d = 1
             else:
                 app.index.save_change(change)
                 try:
@@ -92,18 +100,41 @@ def run_sleep(
                     change.note = str(e)
                     app.index.save_change(change)
                     rep.errors.append(str(e))
-                    return
+                    return 0, 0
                 rep.applied += 1
+                applied_d = 1
                 if change.unit is not None:
                     touched_units.add(change.unit.id)
                     touched_subjects.add(change.unit.subject)
             cons.record(change)
+            return applied_d, pending_d
 
         try:
+            if control is not None:
+                control.check_pause_or_abort()
+                control.report(stage="triage", message="Triaging unconsolidated chunks…")
             plan = plan_batches(app, max_chunks)
             app.index.mark_chunks_consolidated(plan.skipped)
             rep.chunks_skipped = len(plan.skipped)
-            say(f"triage: {sum(len(b) for b in plan.batches)} chunks in {len(plan.batches)} batches")
+            total_batch_chunks = sum(len(b) for b in plan.batches)
+            say(f"triage: {total_batch_chunks} chunks in {len(plan.batches)} batches")
+            if control is not None:
+                if not cumulative_progress:
+                    control.report(
+                        stage="extract",
+                        chunks_done=len(plan.skipped),
+                        chunks_total=total_batch_chunks + len(plan.skipped),
+                        batches_done=0,
+                        batches_total=len(plan.batches),
+                    )
+                else:
+                    if plan.skipped:
+                        control.add_chunks_done(len(plan.skipped))
+                    control.report(
+                        stage="extract",
+                        batches_done=0,
+                        batches_total=len(plan.batches),
+                    )
 
             workers = max(1, int(app.cfg.sleep.concurrency))
 
@@ -115,9 +146,41 @@ def run_sleep(
                 except LLMError as e:
                     return [], 0, e
 
+            def _finish_batch(batch_idx: int, batch: list[Any], cands: list[Candidate], dropped: int) -> None:
+                rep.ungrounded_dropped += dropped
+                rep.candidates += len(cands)
+                batch_applied = 0
+                batch_pending = 0
+                if control is not None and cands:
+                    control.report(
+                        stage="consolidate",
+                        message=f"Consolidating {len(cands)} candidates from batch {batch_idx}/{len(plan.batches)}",
+                    )
+                for cand in cands:
+                    a_d, p_d = handle(cand)
+                    batch_applied += a_d
+                    batch_pending += p_d
+                app.index.mark_chunks_consolidated([c.id for c in batch])
+                rep.batches += 1
+                rep.chunks_read += len(batch)
+                if control is not None:
+                    control.add_chunks_done(len(batch), applied_delta=batch_applied, pending_delta=batch_pending)
+                    control.report(
+                        stage="extract",
+                        batches_done=rep.batches,
+                        batches_total=len(plan.batches),
+                    )
+
             if workers > 1 and len(plan.batches) > 1:
                 # Extract in parallel windows while consolidating strictly in deterministic batch order.
                 for start in range(0, len(plan.batches), workers):
+                    if control is not None:
+                        control.check_pause_or_abort()
+                        end_idx = min(start + workers, len(plan.batches))
+                        control.report(
+                            stage="extract",
+                            message=f"Extracting batches {start + 1}–{end_idx}/{len(plan.batches)} (×{workers})",
+                        )
                     window = plan.batches[start : start + workers]
                     with ThreadPoolExecutor(max_workers=min(workers, len(window))) as pool:
                         futures = [pool.submit(_extract_one, start + offset + 1, b) for offset, b in enumerate(window)]
@@ -128,29 +191,21 @@ def run_sleep(
                                 raise err
                             rep.errors.append(f"batch {start + offset + 1}: {err}")
                             continue
-                        rep.ungrounded_dropped += dropped
-                        rep.candidates += len(cands)
-                        for cand in cands:
-                            handle(cand)
-                        app.index.mark_chunks_consolidated([c.id for c in batch])
-                        rep.batches += 1
-                        rep.chunks_read += len(batch)
+                        _finish_batch(start + offset + 1, batch, cands, dropped)
             else:
                 for i, batch in enumerate(plan.batches, 1):
+                    if control is not None:
+                        control.check_pause_or_abort()
                     cands, dropped, err = _extract_one(i, batch)
                     if err is not None:
                         if is_outage(err):
                             raise err
                         rep.errors.append(f"batch {i}: {err}")
                         continue
-                    rep.ungrounded_dropped += dropped
-                    rep.candidates += len(cands)
-                    for cand in cands:
-                        handle(cand)
-                    app.index.mark_chunks_consolidated([c.id for c in batch])
-                    rep.batches += 1
-                    rep.chunks_read += len(batch)
+                    _finish_batch(i, batch, cands, dropped)
 
+            if control is not None:
+                control.check_pause_or_abort()
             signal_cands = candidates_from_signals(app, app.index.list_signals(status=SignalStatus.OPEN))
             for cand, sig in signal_cands:
                 handle(cand)
@@ -158,6 +213,9 @@ def run_sleep(
                 rep.signals_used += 1
 
             # Reconcile dirty units & propose ARCHIVE for orphaned units.
+            if control is not None:
+                control.check_pause_or_abort()
+                control.report(stage="reconcile", message="Reconciling dirty units…")
             dirty_subjects = {u.subject for u in app.index.dirty_units()}
             pr = reconcile_dirty_and_prune(app, run_id)
             rep.dirty_reconciled = pr.dirty_reconciled
@@ -172,6 +230,11 @@ def run_sleep(
             )
 
             if briefs and touched_subjects:
+                if control is not None:
+                    control.check_pause_or_abort()
+                    control.report(
+                        stage="briefs", message=f"Refreshing topic briefs ({len(touched_subjects)} subjects)…"
+                    )
                 say(f"anticipate: refreshing briefs for {len(touched_subjects)} subject(s)")
                 written_briefs, archived_briefs = refresh_briefs(app, touched_subjects)
                 rep.briefs = len(written_briefs)
@@ -183,11 +246,19 @@ def run_sleep(
             rep.promoted = len(promote(app))
 
             if rehearsal:
+                if control is not None:
+                    control.check_pause_or_abort()
+                    control.report(stage="rehearse", message="Generating probes and checking retention…")
                 say("rehearse: generating probes and checking retention")
                 fetched_touched = app.index.units_by_id(touched_units) if touched_units else {}
                 new_units = [u for u in fetched_touched.values() if u.status == UnitStatus.ACTIVE]
                 rep.probes_created = ensure_probes(app, new_units)
                 rep.rehearsal = rehearse(app, run_id, touched_units)
+        except JobAborted:
+            rep.ops = dict(ops_counter)
+            app.index.finish_sleep_run(run_id, "abandoned", rep.stats())
+            app.git_store.commit(f"Sleep {run_id} (abandoned: {rep.applied} applied, {rep.pending} for review)")
+            raise
         except Exception as e:
             rep.ops = dict(ops_counter)
             rep.errors.append(f"{type(e).__name__}: {e}")

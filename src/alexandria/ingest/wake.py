@@ -19,6 +19,7 @@ from .vault import scan_vault
 
 if TYPE_CHECKING:
     from ..app import App
+    from ..jobs import JobControl
 
 _EMBED_BATCH_CHUNKS = 256
 
@@ -156,13 +157,20 @@ def _ingest_document(app: App, clean_doc: RawDocument, report: WakeReport) -> No
     _commit_doc_batch(app, [(clean_doc, chunks)], report)
 
 
-def run_wake(app: App, *, sources: Sequence[str] | None = None) -> WakeReport:
+def run_wake(
+    app: App,
+    *,
+    sources: Sequence[str] | None = None,
+    control: JobControl | None = None,
+) -> WakeReport:
     """Sync all (or selected) Layer 1 sources into the index, never mutating source files."""
     report = WakeReport()
     wanted = set(sources) if sources else None
 
     with app.lock():
         for src in app.cfg.sources:
+            if control is not None:
+                control.check_pause_or_abort()
             if wanted is not None and src.name not in wanted:
                 continue
             if not src.path:
@@ -171,6 +179,8 @@ def run_wake(app: App, *, sources: Sequence[str] | None = None) -> WakeReport:
             if not root.exists():
                 report.errors.append(f"source {src.name!r}: path does not exist: {root}")
                 continue
+            if control is not None:
+                control.report(stage="wake", message=f"Scanning {src.name}…")
 
             active_skipped_ids: set[str] = set()
             if src.type == "vault":
@@ -192,12 +202,19 @@ def run_wake(app: App, *, sources: Sequence[str] | None = None) -> WakeReport:
             updated_hashes: list[tuple[str, str]] = []
 
             for doc in docs:
+                if control is not None:
+                    control.check_pause_or_abort()
                 seen_ids.add(doc.id)
                 clean_doc, redacted = _scrub_document(doc)
                 cur_hash = clean_doc.content_hash
                 prev_hash = existing_hashes.get(clean_doc.id)
                 if prev_hash == cur_hash:
                     report.docs_unchanged += 1
+                    continue
+
+                # Fast path: if only `distill_mode` policy changed, update metadata without re-embedding!
+                if prev_hash is not None and app.index.update_doc_distill_mode_if_text_unchanged(clean_doc):
+                    report.docs_updated += 1
                     continue
 
                 report.secrets_redacted += redacted
@@ -212,6 +229,11 @@ def run_wake(app: App, *, sources: Sequence[str] | None = None) -> WakeReport:
 
                 if pending_chunk_count >= _EMBED_BATCH_CHUNKS or len(pending_batch) >= 64:
                     _commit_doc_batch(app, pending_batch, report)
+                    if control is not None:
+                        control.report(
+                            stage="wake",
+                            message=f"Syncing {src.name}: +{report.docs_added} added, ~{report.docs_updated} updated",
+                        )
                     pending_batch.clear()
                     pending_chunk_count = 0
 

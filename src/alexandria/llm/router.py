@@ -65,6 +65,28 @@ def is_outage(err: LLMError) -> bool:
     return isinstance(err.__cause__, httpx.TransportError) or "cannot reach" in str(err)
 
 
+def list_available_models(cfg: LLMConfig, *, timeout_s: float = 2.5) -> list[str]:
+    """Query the default LLM provider's model listing best-effort (never raises on offline providers)."""
+    prov = cfg.provider("default")
+    headers: dict[str, str] = {}
+    key = prov.api_key()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    base = prov.base_url.rstrip("/")
+    api = prov.resolved_api()
+    try:
+        with httpx.Client(base_url=base, headers=headers, timeout=timeout_s) as client:
+            if api == "ollama":
+                r = client.get("/api/tags")
+                r.raise_for_status()
+                return sorted({str(m.get("name", "")) for m in r.json().get("models", []) if m.get("name")})
+            r = client.get("/models")
+            r.raise_for_status()
+            return sorted({str(m.get("id", "")) for m in r.json().get("data", []) if m.get("id")})
+    except Exception:
+        return []
+
+
 def clean_output(content: str) -> str:
     content = _THINK.sub("", content)
     if "</think>" in content:
