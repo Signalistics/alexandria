@@ -11,13 +11,28 @@ from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from ..auto import Scheduler
 from ..errors import AlexandriaError, AuthError, ForbiddenError
+from ..ingest.drops import save_drop
 from ..ingest.wake import run_wake
-from ..model import Caller, Signal, SignalKind, UnitKind, UnitStatus
-from ..security.acl import visible
+from ..model import (
+    EVERYONE,
+    Caller,
+    Change,
+    ChangeStatus,
+    Signal,
+    SignalKind,
+    SignalStatus,
+    UnitKind,
+    UnitStatus,
+)
+from ..people import build_digest, find_experts
+from ..security.acl import combine, normalize, visible
 from ..security.auth import SESSION_COOKIE
+from ..sleep.cycle import run_sleep
+from ..sleep.review import approve, describe_change, reject, retire_unit, verify_unit
 from ..store.search import SearchFilters, hybrid_search
 from .answer import ask
 from .mcp_server import REQUEST_CALLER, build_mcp_server
@@ -41,6 +56,25 @@ class FlagBody(BaseModel):
     suggested_update: str | None = None
     unit_id: str | None = None
     doc_id: str | None = None
+
+
+class DropBody(BaseModel):
+    text: str = Field(min_length=1)
+    title: str | None = None
+    source_url: str | None = None
+    subject: str = "general"
+    acl: list[str] | None = None
+
+
+class ApproveBody(BaseModel):
+    title: str | None = None
+    body: str | None = None
+    note: str | None = None
+    redact_trace_quotes: bool = False
+
+
+class NoteBody(BaseModel):
+    note: str | None = None
 
 
 def _build_transport_security(app: App) -> Any | None:
@@ -121,13 +155,19 @@ def create_app(app: App) -> FastAPI:
             transport_security=_build_transport_security(app),
         )
 
+    scheduler = Scheduler(app)
+
     @asynccontextmanager
     async def lifespan(_api: FastAPI) -> AsyncIterator[None]:
-        if mcp_http_app is not None and hasattr(mcp_server, "session_manager"):
-            async with mcp_server.session_manager.run():
+        scheduler.start()
+        try:
+            if mcp_http_app is not None and hasattr(mcp_server, "session_manager"):
+                async with mcp_server.session_manager.run():
+                    yield
+            else:
                 yield
-        else:
-            yield
+        finally:
+            scheduler.stop()
 
     api = FastAPI(title=f"{app.cfg.name} — Alexandria Engine", version="0.1.0", lifespan=lifespan)
 
@@ -197,11 +237,7 @@ def create_app(app: App) -> FastAPI:
     def subjects(caller: Caller = Depends(resolve_request_caller)) -> list[dict[str, Any]]:
         app.index.log_call(caller.name, "api:subjects")
         docs = [d for d in app.index.list_documents() if visible(d.acl, caller.groups)]
-        units = [
-            u
-            for u in app.index.list_units(statuses=[UnitStatus.ACTIVE.value])
-            if visible(u.acl, caller.groups)
-        ]
+        units = [u for u in app.index.list_units(statuses=[UnitStatus.ACTIVE.value]) if visible(u.acl, caller.groups)]
         doc_c = collections.Counter(d.subject for d in docs)
         unit_c = collections.Counter(u.subject for u in units if u.kind != UnitKind.BRIEF)
         briefs = {u.subject for u in units if u.kind == UnitKind.BRIEF}
@@ -307,11 +343,7 @@ def create_app(app: App) -> FastAPI:
         caller: Caller = Depends(resolve_request_caller),
     ) -> list[dict[str, Any]]:
         app.index.log_call(caller.name, "api:documents")
-        docs = [
-            d
-            for d in app.index.list_documents(subject=subject, bucket=bucket)
-            if visible(d.acl, caller.groups)
-        ]
+        docs = [d for d in app.index.list_documents(subject=subject, bucket=bucket) if visible(d.acl, caller.groups)]
         return [
             {
                 "id": d.id,
@@ -357,10 +389,7 @@ def create_app(app: App) -> FastAPI:
                 "outbound": [lk.model_dump() for lk in links["outbound"]],
                 "inbound": [lk.model_dump() for lk in links["inbound"]],
             },
-            "distilled_units": [
-                {"id": u.id, "kind": u.kind.value, "title": u.title, "dirty": u.dirty}
-                for u in units
-            ],
+            "distilled_units": [{"id": u.id, "kind": u.kind.value, "title": u.title, "dirty": u.dirty} for u in units],
         }
 
     @api.get("/api/units")
@@ -409,6 +438,17 @@ def create_app(app: App) -> FastAPI:
     @api.post("/api/flags")
     def flag_endpoint(body: FlagBody, caller: Caller = Depends(resolve_request_caller)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:flag")
+        sig_acl = normalize(caller.groups)
+        if body.unit_id:
+            target_u = app.index.get_unit(body.unit_id)
+            if target_u is None or not visible(target_u.acl, caller.groups):
+                raise HTTPException(status_code=404, detail="referenced unit not found")
+            sig_acl = combine([sig_acl, target_u.acl])
+        if body.doc_id:
+            target_d = app.index.get_document(body.doc_id)
+            if target_d is None or not visible(target_d.acl, caller.groups):
+                raise HTTPException(status_code=404, detail="referenced document not found")
+            sig_acl = combine([sig_acl, target_d.acl])
         sig = Signal(
             kind=SignalKind.FLAG,
             text=body.text.strip(),
@@ -416,7 +456,7 @@ def create_app(app: App) -> FastAPI:
             unit_id=body.unit_id,
             doc_id=body.doc_id,
             reporter=caller.name,
-            acl=list(caller.groups),
+            acl=sig_acl,
         )
         app.index.add_signal(sig)
         return {"id": sig.id, "status": sig.status.value}
@@ -426,6 +466,138 @@ def create_app(app: App) -> FastAPI:
         app.index.log_call(caller.name, "api:ingest")
         rep = run_wake(app)
         return rep.__dict__
+
+    def _change_visible(change: Change, caller: Caller) -> bool:
+        if change.unit is not None and not visible(change.unit.acl, caller.groups):
+            return False
+        for tid in change.target_ids:
+            t = app.index.get_unit(tid)
+            if t is not None and not visible(t.acl, caller.groups):
+                return False
+        return True
+
+    @api.post("/api/drops")
+    def drop_endpoint(body: DropBody, caller: Caller = Depends(resolve_request_caller)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:drop")
+        requested_acl = normalize(body.acl or [EVERYONE])
+        # Caller may only drop into audiences they belong to (unless admin).
+        if not caller.is_admin:
+            held = set(caller.groups) | {EVERYONE}
+            if requested_acl != [EVERYONE] and not set(requested_acl).issubset(held):
+                raise HTTPException(status_code=403, detail="cannot drop into an ACL group you do not belong to")
+        res = save_drop(
+            app,
+            text=body.text,
+            title=body.title,
+            source_url=body.source_url,
+            subject=body.subject,
+            acl=requested_acl,
+            reporter=caller.name,
+        )
+        return res.__dict__
+
+    @api.get("/api/inbox")
+    def inbox_endpoint(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:inbox")
+        pending = [
+            describe_change(app, c)
+            for c in app.index.list_changes(status=ChangeStatus.PENDING)
+            if _change_visible(c, caller)
+        ]
+        flags = [
+            s.model_dump(mode="json")
+            for s in app.index.list_signals(kind=SignalKind.FLAG, status=SignalStatus.OPEN)
+            if visible(s.acl, caller.groups)
+        ]
+        gaps = [
+            s.model_dump(mode="json")
+            for s in app.index.list_signals(kind=SignalKind.UNANSWERED, status=SignalStatus.OPEN)
+            if visible(s.acl, caller.groups)
+        ]
+        lint_items = [i.model_dump() for i in app.visible_lint_issues(caller)]
+        return {
+            "pending_changes": pending,
+            "flags": flags,
+            "gaps": gaps,
+            "lint_issues": lint_items,
+        }
+
+    @api.post("/api/changes/{change_id}/approve")
+    def approve_endpoint(
+        change_id: str,
+        body: ApproveBody | None = None,
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:approve")
+        chg = app.index.get_change(change_id)
+        if chg is None or not _change_visible(chg, caller):
+            raise HTTPException(status_code=404, detail="change not found")
+        payload = body or ApproveBody()
+        res = approve(
+            app,
+            change_id,
+            by=caller.name,
+            title=payload.title,
+            body=payload.body,
+            note=payload.note,
+            redact_trace_quotes=payload.redact_trace_quotes,
+        )
+        return res.model_dump(mode="json")
+
+    @api.post("/api/changes/{change_id}/reject")
+    def reject_endpoint(
+        change_id: str,
+        body: NoteBody | None = None,
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:reject")
+        chg = app.index.get_change(change_id)
+        if chg is None or not _change_visible(chg, caller):
+            raise HTTPException(status_code=404, detail="change not found")
+        res = reject(app, change_id, by=caller.name, note=(body.note if body else None))
+        return res.model_dump(mode="json")
+
+    @api.post("/api/units/{unit_id}/verify")
+    def verify_endpoint(unit_id: str, caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:verify")
+        u = app.index.get_unit(unit_id)
+        if u is None or not visible(u.acl, caller.groups):
+            raise HTTPException(status_code=404, detail="unit not found")
+        return verify_unit(app, unit_id, by=caller.name).model_dump(mode="json")
+
+    @api.post("/api/units/{unit_id}/retire")
+    def retire_endpoint(
+        unit_id: str,
+        body: NoteBody | None = None,
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:retire")
+        u = app.index.get_unit(unit_id)
+        if u is None or not visible(u.acl, caller.groups):
+            raise HTTPException(status_code=404, detail="unit not found")
+        return retire_unit(app, unit_id, by=caller.name, note=(body.note if body else None)).model_dump(mode="json")
+
+    @api.post("/api/sleep")
+    def sleep_endpoint(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:sleep")
+        return run_sleep(app).stats()
+
+    @api.get("/api/digest")
+    def digest_endpoint(
+        days: int = Query(7, ge=1, le=90),
+        caller: Caller = Depends(resolve_request_caller),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:digest")
+        return build_digest(app, caller, days=days)
+
+    @api.get("/api/experts")
+    def experts_endpoint(
+        q: str = Query(..., min_length=1),
+        k: int = Query(5, ge=1, le=20),
+        caller: Caller = Depends(resolve_request_caller),
+    ) -> list[dict[str, Any]]:
+        app.index.log_call(caller.name, "api:experts")
+        return find_experts(app, q, caller, k=k)
 
     if mcp_http_app is not None:
         api.mount("/mcp", _wrap_mcp_asgi(app, mcp_http_app))

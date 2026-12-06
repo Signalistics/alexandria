@@ -199,6 +199,9 @@ def ask(
     )
     if log:
         app.index.log_answer(caller, question, len(items), len(cited_items), answered, latency)
+        cited_unit_ids = [c.id for c in cited_items if c.kind in ("unit", "brief")]
+        if cited_unit_ids:
+            app.index.log_unit_usage(caller, cited_unit_ids, "cited")
         if not answered:
             app.index.add_signal(Signal(kind=SignalKind.UNANSWERED, text=question, reporter=caller, acl=list(groups)))
     return ans

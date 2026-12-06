@@ -23,13 +23,21 @@ RRF_K = 60
 _WORD = re.compile(r"\w+", re.UNICODE)
 
 
-def fts_query(text: str) -> str | None:
-    """Turn free text into a safe FTS5 OR-query of quoted tokens (no operator injection)."""
+def fts_queries(text: str) -> tuple[str | None, str | None]:
+    """Return `(and_query, or_query)` for FTS5: conjunctive AND first, disjunctive OR fallback."""
     words = [w for w in _WORD.findall(text.lower()) if len(w) > 1]
     if not words:
-        return None
-    seen = list(dict.fromkeys(words))
-    return " OR ".join(f'"{w}"' for w in seen[:32])
+        return None, None
+    seen = list(dict.fromkeys(words))[:16]
+    or_q = " OR ".join(f'"{w}"' for w in seen)
+    and_q = " AND ".join(f'"{w}"' for w in seen) if len(seen) > 1 else None
+    return and_q, or_q
+
+
+def fts_query(text: str) -> str | None:
+    """Backward-compatible single FTS5 OR-query helper."""
+    _, or_q = fts_queries(text)
+    return or_q
 
 
 @dataclass
@@ -101,11 +109,11 @@ def _unit_multiplier(u: KnowledgeUnit) -> float:
     return 1.3
 
 
-def _rrf_merge(vec_ids: Sequence[str], lex_ids: Sequence[str]) -> dict[str, float]:
+def _rrf_merge(rankings: Sequence[tuple[Sequence[str], float]]) -> dict[str, float]:
     scores: dict[str, float] = {}
-    for ranking in (vec_ids, lex_ids):
+    for ranking, weight in rankings:
         for rank, item_id in enumerate(ranking):
-            scores[item_id] = scores.get(item_id, 0.0) + 1.0 / (RRF_K + rank + 1)
+            scores[item_id] = scores.get(item_id, 0.0) + weight / (RRF_K + rank + 1)
     return scores
 
 
@@ -119,43 +127,56 @@ def hybrid_search(
     k: int = 8,
     filters: SearchFilters | None = None,
     min_similarity: float = 0.05,
+    max_chunks_per_doc: int = 2,
 ) -> list[SearchHit]:
     """Search Layer 1 canonical chunks and Layer 2 distilled units with pre-ranking ACL & lifecycle ranking."""
     flt = filters or SearchFilters()
     pool = max(60, k * 8)
     qv = embedder.embed_query(query)
-    match = fts_query(query)
+    vec_weight = 1.0 if getattr(embedder, "is_semantic", True) else 0.35
+    and_match, or_match = fts_queries(query)
     hits: list[SearchHit] = []
 
     if flt.layer in ("all", "docs"):
-        vec_hits = vectors.search(
-            "chunk", qv, groups, limit=pool, min_similarity=min_similarity, filters=flt
-        )
+        vec_hits = vectors.search("chunk", qv, groups, limit=pool, min_similarity=min_similarity, filters=flt)
         sim_map = {h.id: h.similarity for h in vec_hits}
         vec_ids = [h.id for h in vec_hits]
-        lex_ids = (
+        lex_and = (
             index.chunk_fts_search(
-                match,
+                and_match,
                 pool,
                 groups=groups,
                 predicate=lambda ch: chunk_matches_filters(ch, flt),
             )
-            if match
+            if and_match
             else []
         )
-        cand_ids = list(dict.fromkeys([*vec_ids, *lex_ids]))
+        lex_or = (
+            index.chunk_fts_search(
+                or_match,
+                pool,
+                groups=groups,
+                predicate=lambda ch: chunk_matches_filters(ch, flt),
+            )
+            if or_match
+            else []
+        )
+        cand_ids = list(dict.fromkeys([*vec_ids, *lex_and, *lex_or]))
         chunk_map = index.chunks_by_id(cand_ids)
 
         # Final defense-in-depth check in case a custom VectorStore returned stale payload entries.
         vis_vec = [
             cid
             for cid in vec_ids
-            if (c := chunk_map.get(cid)) is not None
-            and visible(c.acl, groups)
-            and chunk_matches_filters(c, flt)
+            if (c := chunk_map.get(cid)) is not None and visible(c.acl, groups) and chunk_matches_filters(c, flt)
         ]
-        vis_lex = [cid for cid in lex_ids if cid in chunk_map]
-        fused = _rrf_merge(vis_vec, vis_lex)
+        vis_and = [cid for cid in lex_and if cid in chunk_map]
+        vis_or = [cid for cid in lex_or if cid in chunk_map]
+        rankings: list[tuple[Sequence[str], float]] = [(vis_vec, vec_weight), (vis_or, 1.0)]
+        if vis_and:
+            # Boost documents matching ALL query terms ahead of partial single-term hits.
+            rankings.append((vis_and, 2.0))
+        fused = _rrf_merge(rankings)
         for cid, base_score in fused.items():
             ch = chunk_map[cid]
             hits.append(
@@ -184,33 +205,43 @@ def hybrid_search(
             )
 
     if flt.layer in ("all", "units", "briefs"):
-        vec_hits = vectors.search(
-            "unit", qv, groups, limit=pool, min_similarity=min_similarity, filters=flt
-        )
+        vec_hits = vectors.search("unit", qv, groups, limit=pool, min_similarity=min_similarity, filters=flt)
         sim_map = {h.id: h.similarity for h in vec_hits}
         vec_ids = [h.id for h in vec_hits]
-        lex_ids = (
+        lex_and = (
             index.unit_fts_search(
-                match,
+                and_match,
                 pool,
                 groups=groups,
                 predicate=lambda u: unit_matches_filters(u, flt),
             )
-            if match
+            if and_match
             else []
         )
-        cand_ids = list(dict.fromkeys([*vec_ids, *lex_ids]))
+        lex_or = (
+            index.unit_fts_search(
+                or_match,
+                pool,
+                groups=groups,
+                predicate=lambda u: unit_matches_filters(u, flt),
+            )
+            if or_match
+            else []
+        )
+        cand_ids = list(dict.fromkeys([*vec_ids, *lex_and, *lex_or]))
         unit_map = index.units_by_id(cand_ids)
 
         vis_vec = [
             uid
             for uid in vec_ids
-            if (u := unit_map.get(uid)) is not None
-            and visible(u.acl, groups)
-            and unit_matches_filters(u, flt)
+            if (u := unit_map.get(uid)) is not None and visible(u.acl, groups) and unit_matches_filters(u, flt)
         ]
-        vis_lex = [uid for uid in lex_ids if uid in unit_map]
-        fused = _rrf_merge(vis_vec, vis_lex)
+        vis_and = [uid for uid in lex_and if uid in unit_map]
+        vis_or = [uid for uid in lex_or if uid in unit_map]
+        rankings = [(vis_vec, vec_weight), (vis_or, 1.0)]
+        if vis_and:
+            rankings.append((vis_and, 2.0))
+        fused = _rrf_merge(rankings)
         for uid, base_score in fused.items():
             u = unit_map[uid]
             primary_uri = u.sources[0].uri if u.sources else None
@@ -239,4 +270,18 @@ def hybrid_search(
             )
 
     hits.sort(key=lambda h: (-h.score, -h.similarity, h.id))
+    # Cap duplicate chunks from the same canonical document so one long file doesn't crowd top-k.
+    if max_chunks_per_doc > 0:
+        deduped: list[SearchHit] = []
+        per_doc: dict[str, int] = {}
+        for h in hits:
+            if h.layer == "chunk" and h.doc_id:
+                seen_n = per_doc.get(h.doc_id, 0)
+                if seen_n >= max_chunks_per_doc:
+                    continue
+                per_doc[h.doc_id] = seen_n + 1
+            deduped.append(h)
+            if len(deduped) >= k:
+                break
+        return deduped
     return hits[:k]

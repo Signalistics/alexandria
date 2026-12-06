@@ -268,9 +268,7 @@ def test_fts5_and_vector_preranking_filters_never_crowd_out_visible_hits(tmp_pat
     assert {h.id for h in hits} == {"ch_pub_0", "ch_pub_1"}
 
     # Subject filter must exclude high-scoring other-subject docs BEFORE computing 0.6*best floor.
-    eng_hits = hybrid_search(
-        idx, vecs, emb, "aurora confidential", ["*"], k=5, filters=SearchFilters(subject="eng")
-    )
+    eng_hits = hybrid_search(idx, vecs, emb, "aurora confidential", ["*"], k=5, filters=SearchFilters(subject="eng"))
     assert len(eng_hits) == 2
     assert all(h.subject == "eng" for h in eng_hits)
     idx.close()
@@ -311,9 +309,7 @@ def test_auth_fail_closed_and_proxy_wildcard_stripped() -> None:
     with pytest.raises(AuthError):
         none_auth.resolve_headers({}, client_ip=None)
 
-    proxy_auth = AuthResolver(
-        AuthConfig(mode="proxy", proxy=ProxyAuthConfig(trusted_proxies=["127.0.0.1"]))
-    )
+    proxy_auth = AuthResolver(AuthConfig(mode="proxy", proxy=ProxyAuthConfig(trusted_proxies=["127.0.0.1"])))
     caller = proxy_auth.resolve_headers(
         {"Remote-User": "mallory", "Remote-Groups": "*, eng"},
         client_ip="127.0.0.1",

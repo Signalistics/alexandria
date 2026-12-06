@@ -11,7 +11,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from .errors import ConfigError
-from .model import EVERYONE, DistillMode, Role, TrustLevel
+from .model import EVERYONE, DistillMode, Op, Role, TrustLevel, UnitKind
 
 DEFAULT_VAULT_DISTILL_POLICY: dict[str, DistillMode] = {
     "reference": DistillMode.AUTO,
@@ -215,11 +215,59 @@ class ChunkingConfig(BaseModel):
     overlap: int = 150
 
 
+class SleepConfig(BaseModel):
+    batch_chunks: int = 8
+    max_chunks_per_run: int = 200
+    min_chunk_chars: int = 40
+    similar_k: int = 6
+    similarity_floor: float = 0.15
+    merge_similarity: float = 0.25
+    brief_min_units: int = 2
+    brief_min_questions: int = 2
+    max_briefs_per_run: int = 20
+    probe_sample: int = 10
+    retention_drop_threshold: float = 0.2
+
+
+class ReviewConfig(BaseModel):
+    auto_apply_ops: list[Op] = Field(default_factory=lambda: [Op.ADD, Op.MERGE])
+    min_confidence: float = 0.75
+    review_kinds: list[UnitKind] = Field(default_factory=list)
+    traces_need_review: bool = True
+
+
+class ContextConfig(BaseModel):
+    window_days: int = 14
+    promote: int = 8
+    gaps: int = 5
+    max_chars: int = 3500
+
+
+class TracesConfig(BaseModel):
+    idle_minutes: int = 10
+    max_chars: int = 60_000
+    subject_map: dict[str, str] = Field(default_factory=dict)
+
+
+class AutoConfig(BaseModel):
+    enabled: bool = False
+    ingest_every_minutes: int = 10
+    sleep_at: str | None = "02:00"
+    sleep_when_buffer: int = 150
+    sleep_when_flags: int = 3
+    min_minutes_between_sleeps: int = 60
+
+
 class Config(BaseModel):
     name: str = "Alexandria"
     data_dir: str = ".alexandria-data"
     sources: list[SourceConfig] = Field(default_factory=list)
     chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
+    sleep: SleepConfig = Field(default_factory=SleepConfig)
+    review: ReviewConfig = Field(default_factory=ReviewConfig)
+    context: ContextConfig = Field(default_factory=ContextConfig)
+    traces: TracesConfig = Field(default_factory=TracesConfig)
+    auto: AutoConfig = Field(default_factory=AutoConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     vector_store: VectorStoreConfig = Field(default_factory=VectorStoreConfig)

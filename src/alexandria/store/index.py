@@ -15,11 +15,14 @@ import numpy as np
 
 from ..model import (
     Caller,
+    Change,
+    ChangeStatus,
     Chunk,
     DistillMode,
     DocLink,
     KnowledgeUnit,
     LintIssue,
+    Probe,
     RawDocument,
     Role,
     Signal,
@@ -204,6 +207,56 @@ CREATE TABLE IF NOT EXISTS call_log(
   caller TEXT NOT NULL,
   action TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS changes(
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  op TEXT NOT NULL,
+  status TEXT NOT NULL,
+  needs_review INTEGER NOT NULL,
+  depends_on TEXT,
+  created_at TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS changes_status ON changes(status);
+CREATE INDEX IF NOT EXISTS changes_run ON changes(run_id);
+
+CREATE TABLE IF NOT EXISTS sleep_runs(
+  id TEXT PRIMARY KEY,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  status TEXT NOT NULL,
+  stats TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS probes(
+  id TEXT PRIMARY KEY,
+  unit_id TEXT NOT NULL,
+  unit_version INTEGER NOT NULL,
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS probes_unit ON probes(unit_id);
+
+CREATE TABLE IF NOT EXISTS probe_results(
+  run_id TEXT NOT NULL,
+  probe_id TEXT NOT NULL,
+  passed INTEGER NOT NULL,
+  ts TEXT NOT NULL,
+  detail TEXT
+);
+CREATE INDEX IF NOT EXISTS probe_results_probe ON probe_results(probe_id);
+
+CREATE TABLE IF NOT EXISTS unit_usage(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  caller TEXT NOT NULL,
+  unit_id TEXT NOT NULL,
+  event TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS unit_usage_ts ON unit_usage(ts);
 """
 
 
@@ -669,6 +722,15 @@ class Index:
         with self.tx() as conn:
             conn.execute("UPDATE units SET embedding=? WHERE id=?", (_vec_to_blob(vec), unit_id))
 
+    def delete_unit(self, unit_id: str) -> None:
+        with self.tx() as conn:
+            row = conn.execute("SELECT rowid FROM units WHERE id=?", (unit_id,)).fetchone()
+            if row is not None:
+                conn.execute("DELETE FROM units_fts WHERE rowid=?", (row["rowid"],))
+                conn.execute("DELETE FROM units WHERE id=?", (unit_id,))
+            conn.execute("DELETE FROM unit_citations WHERE unit_id=?", (unit_id,))
+            conn.execute("UPDATE probes SET active=0 WHERE unit_id=?", (unit_id,))
+
     def get_unit(self, unit_id: str) -> KnowledgeUnit | None:
         with self._lock:
             row = self._conn.execute("SELECT data, dirty FROM units WHERE id=?", (unit_id,)).fetchone()
@@ -960,29 +1022,288 @@ class Index:
                 (utcnow().isoformat(), caller, action),
             )
 
+    # -- Phase 2: sleep buffer, changes, runs, probes, unit usage -----------------------------
+
+    def set_signal_status(self, signal_id: str, status: SignalStatus) -> None:
+        with self.tx() as conn:
+            row = conn.execute("SELECT data FROM signals WHERE id=?", (signal_id,)).fetchone()
+            if not row:
+                return
+            sig = Signal.model_validate_json(row["data"])
+            sig.status = status
+            conn.execute(
+                "UPDATE signals SET status=?, data=? WHERE id=?",
+                (status.value, sig.model_dump_json(), signal_id),
+            )
+
+    def unconsolidated_chunks(self, limit: int = 200) -> list[Chunk]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM chunks
+                WHERE consolidated=0 AND distill_mode != 'skip'
+                ORDER BY COALESCE(effective_date, ''), rowid ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [self._row_to_chunk(r) for r in rows]
+
+    def count_unconsolidated_chunks(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE consolidated=0 AND distill_mode != 'skip'"
+            ).fetchone()
+            return int(row[0])
+
+    def mark_chunks_consolidated(self, chunk_ids: Sequence[str]) -> None:
+        if not chunk_ids:
+            return
+        placeholders = ",".join("?" for _ in chunk_ids)
+        with self.tx() as conn:
+            conn.execute(
+                f"UPDATE chunks SET consolidated=1 WHERE id IN ({placeholders})",  # noqa: S608
+                list(chunk_ids),
+            )
+
+    def dirty_units(self) -> list[KnowledgeUnit]:
+        with self._lock:
+            rows = self._conn.execute("SELECT data, dirty FROM units WHERE dirty=1 AND status='active'").fetchall()
+        out = []
+        for r in rows:
+            u = KnowledgeUnit.model_validate_json(r["data"])
+            u.dirty = True
+            out.append(u)
+        return out
+
+    def mark_unit_clean(self, unit_id: str) -> None:
+        with self.tx() as conn:
+            row = conn.execute("SELECT data FROM units WHERE id=?", (unit_id,)).fetchone()
+            if not row:
+                return
+            u = KnowledgeUnit.model_validate_json(row["data"])
+            u.dirty = False
+            conn.execute("UPDATE units SET dirty=0, data=? WHERE id=?", (u.model_dump_json(), unit_id))
+
+    def save_change(self, change: Change) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO changes(id, run_id, op, status, needs_review, depends_on, created_at, data)
+                VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                  status=excluded.status, needs_review=excluded.needs_review,
+                  depends_on=excluded.depends_on, data=excluded.data
+                """,
+                (
+                    change.id,
+                    change.run_id,
+                    change.op.value,
+                    change.status.value,
+                    int(change.needs_review),
+                    change.depends_on,
+                    change.created_at.isoformat(),
+                    change.model_dump_json(),
+                ),
+            )
+
+    def get_change(self, change_id: str) -> Change | None:
+        with self._lock:
+            row = self._conn.execute("SELECT data FROM changes WHERE id=?", (change_id,)).fetchone()
+            return Change.model_validate_json(row["data"]) if row else None
+
+    def list_changes(
+        self,
+        *,
+        status: ChangeStatus | None = None,
+        since: datetime | None = None,
+        limit: int = 100,
+    ) -> list[Change]:
+        sql = "SELECT data FROM changes WHERE 1=1"
+        params: list[Any] = []
+        if status is not None:
+            sql += " AND status=?"
+            params.append(status.value)
+        if since is not None:
+            sql += " AND created_at >= ?"
+            params.append(since.isoformat())
+        sql += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [Change.model_validate_json(r["data"]) for r in rows]
+
+    def dependent_changes(self, parent_id: str) -> list[Change]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT data FROM changes WHERE depends_on=? AND status='pending'", (parent_id,)
+            ).fetchall()
+            return [Change.model_validate_json(r["data"]) for r in rows]
+
+    def start_sleep_run(self, run_id: str) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO sleep_runs(id, started_at, finished_at, status, stats) VALUES (?,?,NULL,'running','{}')",
+                (run_id, utcnow().isoformat()),
+            )
+
+    def finish_sleep_run(self, run_id: str, status: str, stats: dict[str, Any]) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE sleep_runs SET finished_at=?, status=?, stats=? WHERE id=?",
+                (utcnow().isoformat(), status, json.dumps(stats, default=str), run_id),
+            )
+
+    def last_sleep_run(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, started_at, finished_at, status, stats FROM sleep_runs ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": str(row["id"]),
+            "started_at": str(row["started_at"]),
+            "finished_at": row["finished_at"],
+            "status": str(row["status"]),
+            "stats": json.loads(row["stats"]),
+        }
+
+    def add_probe(self, probe: Probe) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO probes(id, unit_id, unit_version, question, answer, created_at, active) "
+                "VALUES (?,?,?,?,?,?,1)",
+                (
+                    probe.id,
+                    probe.unit_id,
+                    probe.unit_version,
+                    probe.question,
+                    probe.answer,
+                    probe.created_at.isoformat(),
+                ),
+            )
+
+    def probe_for_unit(self, unit_id: str) -> Probe | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM probes WHERE unit_id=? AND active=1 ORDER BY created_at DESC LIMIT 1",
+                (unit_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return Probe(
+            id=str(row["id"]),
+            unit_id=str(row["unit_id"]),
+            unit_version=int(row["unit_version"]),
+            question=str(row["question"]),
+            answer=str(row["answer"]),
+            active=bool(row["active"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
+    def active_probes(self) -> list[Probe]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM probes WHERE active=1").fetchall()
+        return [
+            Probe(
+                id=str(r["id"]),
+                unit_id=str(r["unit_id"]),
+                unit_version=int(r["unit_version"]),
+                question=str(r["question"]),
+                answer=str(r["answer"]),
+                active=True,
+                created_at=datetime.fromisoformat(r["created_at"]),
+            )
+            for r in rows
+        ]
+
+    def deactivate_probes(self, unit_id: str) -> None:
+        with self.tx() as conn:
+            conn.execute("UPDATE probes SET active=0 WHERE unit_id=?", (unit_id,))
+
+    def add_probe_result(self, run_id: str, probe_id: str, passed: bool, detail: str = "") -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO probe_results(run_id, probe_id, passed, ts, detail) VALUES (?,?,?,?,?)",
+                (run_id, probe_id, int(passed), utcnow().isoformat(), detail[:500]),
+            )
+
+    def last_probe_result(self, probe_id: str) -> bool | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT passed FROM probe_results WHERE probe_id=? ORDER BY ts DESC LIMIT 1",
+                (probe_id,),
+            ).fetchone()
+            return bool(row["passed"]) if row else None
+
+    def log_unit_usage(self, caller: str, unit_ids: Sequence[str], event: str) -> None:
+        if not unit_ids:
+            return
+        ts = utcnow().isoformat()
+        with self.tx() as conn:
+            conn.executemany(
+                "INSERT INTO unit_usage(ts, caller, unit_id, event) VALUES (?,?,?,?)",
+                [(ts, caller, uid, event) for uid in unit_ids],
+            )
+
+    def unit_demand(self, since: datetime) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT unit_id, COUNT(*) AS n FROM unit_usage WHERE ts >= ? GROUP BY unit_id",
+                (since.isoformat(),),
+            ).fetchall()
+            return {str(r["unit_id"]): int(r["n"]) for r in rows}
+
+    def all_subjects(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT subject FROM documents WHERE deleted=0 "
+                "UNION SELECT DISTINCT subject FROM units WHERE status='active' ORDER BY 1"
+            ).fetchall()
+            return [str(r[0]) for r in rows]
+
+    def topics_by_subject(self) -> dict[str, list[str]]:
+        out: dict[str, set[str]] = {}
+        with self._lock:
+            for r in self._conn.execute(
+                "SELECT subject, topic FROM documents WHERE deleted=0 AND topic IS NOT NULL"
+            ).fetchall():
+                out.setdefault(str(r["subject"]), set()).add(str(r["topic"]))
+            for r in self._conn.execute("SELECT subject, topics FROM units WHERE status='active'").fetchall():
+                for t in json.loads(r["topics"]):
+                    out.setdefault(str(r["subject"]), set()).add(str(t))
+        return {k: sorted(v) for k, v in sorted(out.items())}
+
+    def document_exists(self, doc_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT 1 FROM documents WHERE id=? AND deleted=0", (doc_id,)).fetchone()
+            return row is not None
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             docs = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted=0").fetchone()[0]
             chunks = self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            uncons = self._conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE consolidated=0 AND distill_mode != 'skip'"
+            ).fetchone()[0]
             units = self._conn.execute("SELECT COUNT(*) FROM units WHERE status='active'").fetchone()[0]
             dirty_units = self._conn.execute("SELECT COUNT(*) FROM units WHERE dirty=1").fetchone()[0]
+            pending_changes = self._conn.execute("SELECT COUNT(*) FROM changes WHERE status='pending'").fetchone()[0]
             links = self._conn.execute("SELECT COUNT(*) FROM doc_links").fetchone()[0]
             lint = self._conn.execute("SELECT COUNT(*) FROM lint_issues").fetchone()[0]
             open_signals = self._conn.execute("SELECT COUNT(*) FROM signals WHERE status='open'").fetchone()[0]
-            subjects = [
-                str(r[0])
-                for r in self._conn.execute(
-                    "SELECT DISTINCT subject FROM documents WHERE deleted=0 "
-                    "UNION SELECT DISTINCT subject FROM units WHERE status='active' ORDER BY 1"
-                ).fetchall()
-            ]
+            subjects = self.all_subjects()
         return {
             "documents": int(docs),
             "chunks": int(chunks),
+            "unconsolidated_chunks": int(uncons),
             "active_units": int(units),
             "dirty_units": int(dirty_units),
+            "pending_changes": int(pending_changes),
             "links": int(links),
             "lint_issues": int(lint),
             "open_signals": int(open_signals),
             "subjects": subjects,
+            "last_sleep": self.last_sleep_run(),
         }

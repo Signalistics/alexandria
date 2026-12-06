@@ -83,8 +83,7 @@ def read_document_text(path: Path) -> tuple[str | None, dict[str, object], str, 
             if reader.metadata.title:
                 meta_title = str(reader.metadata.title).strip() or None
             doc_date = _as_datetime(
-                getattr(reader.metadata, "modification_date", None)
-                or getattr(reader.metadata, "creation_date", None)
+                getattr(reader.metadata, "modification_date", None) or getattr(reader.metadata, "creation_date", None)
             )
         return meta_title, {}, text.strip(), doc_date
 

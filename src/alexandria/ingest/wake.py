@@ -12,6 +12,7 @@ from ..security.scrub import scrub, scrub_mapping
 from ..store.vectors import VectorPoint, chunk_payload
 from .chunk import chunk_markdown
 from .library import scan_library
+from .traces import scan_traces
 from .vault import scan_vault
 
 if TYPE_CHECKING:
@@ -98,8 +99,10 @@ def _ingest_document(app: App, clean_doc: RawDocument, report: WakeReport) -> No
         )
 
     old_chunk_ids = app.index.replace_doc_chunks(clean_doc.id, chunks, vecs)
-    if old_chunk_ids and app.cfg.vector_store.backend != "sqlite":
-        app.vectors.delete("chunk", old_chunk_ids)
+    new_chunk_ids = {c.id for c in chunks}
+    removed_ids = [cid for cid in old_chunk_ids if cid not in new_chunk_ids]
+    if removed_ids and app.cfg.vector_store.backend != "sqlite":
+        app.vectors.delete("chunk", removed_ids)
     app.index.upsert_document(clean_doc)
     report.chunks_written += len(chunks)
 
@@ -113,15 +116,19 @@ def run_wake(app: App, *, sources: Sequence[str] | None = None) -> WakeReport:
         for src in app.cfg.sources:
             if wanted is not None and src.name not in wanted:
                 continue
-            if src.type not in ("vault", "library"):
+            if src.type not in ("vault", "library", "traces"):
                 continue
             root = app.cfg.resolve_path(src.path)
             if not root.exists():
                 report.errors.append(f"source {src.name!r} path does not exist: {root}")
                 continue
+            active_skipped_ids: set[str] = set()
             try:
                 if src.type == "vault":
                     docs, links, issues = scan_vault(src, root)
+                elif src.type == "traces":
+                    docs, active_skipped_ids = scan_traces(src, root, app.cfg.traces)
+                    links, issues = [], []
                 else:
                     docs = scan_library(src, root)
                     links, issues = [], []
@@ -130,7 +137,7 @@ def run_wake(app: App, *, sources: Sequence[str] | None = None) -> WakeReport:
                 continue
 
             existing_hashes = app.index.document_hashes(src.name)
-            seen_ids: set[str] = set()
+            seen_ids: set[str] = set(active_skipped_ids)
 
             for doc in docs:
                 seen_ids.add(doc.id)

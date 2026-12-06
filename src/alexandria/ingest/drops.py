@@ -1,0 +1,117 @@
+"""Push-only external document drops (`<data_dir>/drops/`) with SHA-256 drift detection."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import yaml
+
+from ..model import EVERYONE, DistillMode, RawDocument, TrustLevel, new_id, sha256, utcnow
+from ..security.acl import normalize
+from .wake import WakeReport, _ingest_document, _scrub_document
+
+if TYPE_CHECKING:
+    from ..app import App
+
+
+@dataclass
+class DropResult:
+    doc_id: str
+    uri: str
+    status: str  # "created" | "unchanged" | "updated"
+    drift_detected: bool
+    dirty_units_marked: int
+    secrets_redacted: int
+
+
+def save_drop(
+    app: App,
+    *,
+    text: str,
+    title: str | None = None,
+    source_url: str | None = None,
+    subject: str = "general",
+    acl: list[str] | None = None,
+    reporter: str = "anonymous",
+) -> DropResult:
+    """Store an external capture under `<data_dir>/drops/`, index immediately, and flag drift."""
+    drops_dir = app.data_dir / "drops"
+    drops_dir.mkdir(parents=True, exist_ok=True)
+    now = utcnow()
+
+    norm_acl = normalize(acl or [EVERYONE])
+    if source_url and source_url.strip():
+        key = sha256(f"{source_url.strip()}\0{','.join(norm_acl)}")[:16]
+    else:
+        key = new_id("drop")
+    rel_uri = f"drops/{key}.md"
+    doc_title = (title or "").strip() or (source_url.strip() if source_url else f"Drop {key}")
+    body_sha = sha256(text.strip())
+
+    fm = {
+        "title": doc_title,
+        "source_url": source_url.strip() if source_url else None,
+        "ingested_at": now.isoformat(),
+        "sha256": body_sha,
+        "trust": TrustLevel.EXTERNAL.value,
+        "reporter": reporter,
+        "subject": subject,
+    }
+    doc = RawDocument(
+        source="drops",
+        connector="drops",
+        uri=rel_uri,
+        title=doc_title,
+        text=text.strip(),
+        subject=subject,
+        bucket="drops",
+        author=reporter,
+        effective_date=now,
+        created_at=now,
+        updated_at=now,
+        acl=norm_acl,
+        trust=TrustLevel.EXTERNAL,
+        distill_mode=DistillMode.REVIEW,
+        front_matter={k: v for k, v in fm.items() if v is not None},
+    )
+
+    clean_doc, redacted = _scrub_document(doc)
+    with app.lock():
+        existing = app.index.get_document(clean_doc.id)
+        if existing is not None:
+            prev_sha = existing.front_matter.get("sha256")
+            if (
+                prev_sha == body_sha
+                and existing.title == clean_doc.title
+                and existing.subject == clean_doc.subject
+                and existing.acl == clean_doc.acl
+            ):
+                return DropResult(
+                    doc_id=clean_doc.id,
+                    uri=rel_uri,
+                    status="unchanged",
+                    drift_detected=False,
+                    dirty_units_marked=0,
+                    secrets_redacted=0,
+                )
+
+        front = yaml.safe_dump(clean_doc.front_matter, sort_keys=False, allow_unicode=True)
+        (drops_dir / f"{key}.md").write_text(
+            f"---\n{front}---\n\n{clean_doc.text}\n",
+            encoding="utf-8",
+        )
+        rep = WakeReport()
+        _ingest_document(app, clean_doc, rep)
+        dirty = app.index.mark_units_dirty_for_doc(clean_doc.id, new_hash=clean_doc.content_hash)
+        if dirty:
+            app.vectors.set_units_dirty(dirty, dirty=True)
+
+    return DropResult(
+        doc_id=clean_doc.id,
+        uri=rel_uri,
+        status="updated" if existing is not None else "created",
+        drift_detected=existing is not None,
+        dirty_units_marked=len(dirty),
+        secrets_redacted=redacted,
+    )

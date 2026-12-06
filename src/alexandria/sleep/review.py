@@ -1,0 +1,276 @@
+"""Sleep stage 4 — version-pinned human review gate, approvals, rejections, verify & retire.
+
+Adapted from Santhosraj/distill (MIT). Every mutation acquires `app.lock()` to prevent races
+between concurrent HTTP/CLI reviews and background wake/sleep cycles.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from ..errors import ReviewError, StaleChange
+from ..model import (
+    Change,
+    ChangeStatus,
+    DistillMode,
+    KnowledgeUnit,
+    Op,
+    SignalStatus,
+    TrustLevel,
+    UnitStatus,
+    utcnow,
+)
+
+if TYPE_CHECKING:
+    from ..app import App
+
+ALWAYS_REVIEW = {Op.SUPERSEDE, Op.CONTRADICT, Op.ARCHIVE}
+REGRESSION_KEY = "regression_open"
+
+
+def needs_review(app: App, change: Change, regression_open: bool) -> bool:
+    """Decide whether a proposed change waits in the Review Inbox or auto-applies."""
+    if change.op == Op.NOOP:
+        return False
+    cfg = app.cfg.review
+    unit = change.unit
+    has_trace = unit is not None and any(s.connector == "traces" or s.trust == TrustLevel.TRACE for s in unit.sources)
+    has_external = unit is not None and any(s.trust == TrustLevel.EXTERNAL for s in unit.sources)
+    return (
+        change.op in ALWAYS_REVIEW
+        or change.op not in cfg.auto_apply_ops
+        or change.distill_mode != DistillMode.AUTO
+        or change.signal_id is not None
+        or change.quarantine
+        or change.depends_on is not None
+        or regression_open
+        or change.confidence < cfg.min_confidence
+        or has_external
+        or (cfg.traces_need_review and has_trace)
+        or (unit is not None and unit.kind in cfg.review_kinds)
+    )
+
+
+def _check_versions(app: App, change: Change) -> None:
+    for uid, version in change.target_versions.items():
+        cur = app.index.get_unit(uid)
+        if cur is None:
+            raise StaleChange(f"{change.id}: target {uid} no longer exists")
+        if cur.version != version:
+            raise StaleChange(f"{change.id}: target {uid} is at version {cur.version}, change pinned version {version}")
+        if change.op != Op.ARCHIVE and cur.status != UnitStatus.ACTIVE:
+            raise StaleChange(f"{change.id}: target {uid} is {cur.status.value}")
+
+
+def _dirty_citing_briefs(app: App, unit_ids: list[str]) -> None:
+    for uid in unit_ids:
+        dirty = app.index.mark_units_dirty_for_doc(f"unit:{uid}", new_hash=None)
+        if dirty:
+            app.vectors.set_units_dirty(dirty, dirty=True)
+
+
+def _mark_descendants_stale(app: App, root_change_id: str, reason: str) -> None:
+    """Transitively mark all pending changes depending on `root_change_id` as STALE."""
+    queue = [root_change_id]
+    seen: set[str] = set()
+    now = utcnow()
+    while queue:
+        parent_id = queue.pop(0)
+        for child in app.index.dependent_changes(parent_id):
+            if child.id in seen:
+                continue
+            seen.add(child.id)
+            child.status = ChangeStatus.STALE
+            child.note = reason
+            child.decided_at = now
+            app.index.save_change(child)
+            queue.append(child.id)
+
+
+def apply_change(app: App, change: Change) -> list[Path]:
+    """Apply a pending change to the git store, SQLite index, and VectorStore (caller holds app.lock)."""
+    if change.status != ChangeStatus.PENDING:
+        raise ReviewError(f"{change.id} is {change.status.value}, not pending")
+    paths: list[Path] = []
+    affected_units: list[str] = []
+    now = utcnow()
+    u = change.unit
+    if change.op != Op.NOOP:
+        _check_versions(app, change)
+    if u is None:
+        if change.op != Op.NOOP:
+            raise ReviewError(f"{change.id}: {change.op.value} carries no unit")
+    elif change.op in (Op.ADD, Op.MERGE, Op.UPDATE, Op.ARCHIVE):
+        paths.append(app.save_unit(u))
+        affected_units.append(u.id)
+        if change.op in (Op.MERGE, Op.UPDATE, Op.ARCHIVE):
+            app.index.deactivate_probes(u.id)
+    elif change.op in (Op.SUPERSEDE, Op.CONTRADICT):
+        new_u = u.model_copy(
+            update={"status": UnitStatus.ACTIVE, "supersedes": list(change.target_ids), "updated_at": now}
+        )
+        change.unit = new_u
+        paths.append(app.save_unit(new_u))
+        affected_units.append(new_u.id)
+        for tid in change.target_ids:
+            old = app.index.get_unit(tid)
+            if old is None:
+                continue
+            retired = old.model_copy(
+                update={
+                    "status": UnitStatus.SUPERSEDED,
+                    "superseded_by": new_u.id,
+                    "dirty": False,
+                    "version": old.version + 1,
+                    "updated_at": now,
+                }
+            )
+            paths.append(app.save_unit(retired))
+            affected_units.append(tid)
+            app.index.deactivate_probes(tid)
+    if affected_units:
+        _dirty_citing_briefs(app, affected_units)
+    change.status = ChangeStatus.APPLIED
+    change.decided_at = now
+    app.index.save_change(change)
+    if change.signal_id:
+        app.index.set_signal_status(change.signal_id, SignalStatus.CONSUMED)
+    return paths
+
+
+def approve(
+    app: App,
+    change_id: str,
+    by: str,
+    *,
+    title: str | None = None,
+    body: str | None = None,
+    note: str | None = None,
+    redact_trace_quotes: bool = False,
+) -> Change:
+    """Approve a pending change with optional human edits under the App OS file lock."""
+    with app.lock():
+        change = app.index.get_change(change_id)
+        if change is None:
+            raise ReviewError(f"no change {change_id}")
+        if change.status != ChangeStatus.PENDING:
+            raise ReviewError(f"{change_id} is already {change.status.value}")
+        if change.depends_on:
+            parent = app.index.get_change(change.depends_on)
+            if parent is None or parent.status != ChangeStatus.APPLIED:
+                raise ReviewError(f"{change_id} depends on {change.depends_on}, which is not applied yet")
+
+        if change.unit is not None:
+            updates: dict[str, object] = {}
+            if body:
+                updates["body"] = body.strip()
+            if title:
+                updates["title"] = title.strip()
+            if redact_trace_quotes:
+                updates["sources"] = [
+                    s.model_copy(update={"quote": ""}) if s.trust == TrustLevel.TRACE else s
+                    for s in change.unit.sources
+                ]
+            if updates:
+                updates["generated_by"] = f"human:{by}"
+                change.unit = change.unit.model_copy(update=updates)
+
+        change.decided_by = by
+        change.note = note
+        try:
+            paths = apply_change(app, change)
+        except StaleChange as e:
+            change.status = ChangeStatus.STALE
+            change.note = str(e)
+            change.decided_at = utcnow()
+            app.index.save_change(change)
+            _mark_descendants_stale(app, change_id, f"depends on stale change {change_id}")
+            raise
+
+        app.git_store.commit(
+            f"Approve {change.op.value}: {change.title} ({change.id})\n\nApproved by {by}."
+            + (f"\n\n{note}" if note else ""),
+            paths,
+        )
+        return change
+
+
+def reject(app: App, change_id: str, by: str, *, note: str | None = None) -> Change:
+    with app.lock():
+        change = app.index.get_change(change_id)
+        if change is None:
+            raise ReviewError(f"no change {change_id}")
+        if change.status != ChangeStatus.PENDING:
+            raise ReviewError(f"{change_id} is already {change.status.value}")
+        change.status = ChangeStatus.REJECTED
+        change.decided_by = by
+        change.decided_at = utcnow()
+        change.note = note
+        app.index.save_change(change)
+        if change.signal_id:
+            app.index.set_signal_status(change.signal_id, SignalStatus.DISMISSED)
+        _mark_descendants_stale(app, change_id, f"depends on rejected change {change_id}")
+        return change
+
+
+def verify_unit(app: App, unit_id: str, by: str) -> KnowledgeUnit:
+    with app.lock():
+        u = app.index.get_unit(unit_id)
+        if u is None:
+            raise ReviewError(f"no unit {unit_id}")
+        now = utcnow()
+        updated = u.model_copy(
+            update={
+                "last_verified": now,
+                "verified_by": by,
+                "dirty": False,
+                "version": u.version + 1,
+                "updated_at": now,
+            }
+        )
+        path = app.save_unit(updated)
+        app.git_store.commit(f"Verify {u.id}: {u.title}\n\nVerified by {by}.", [path])
+        return updated
+
+
+def retire_unit(app: App, unit_id: str, by: str, *, note: str | None = None) -> KnowledgeUnit:
+    with app.lock():
+        u = app.index.get_unit(unit_id)
+        if u is None:
+            raise ReviewError(f"no unit {unit_id}")
+        now = utcnow()
+        retired = u.model_copy(
+            update={
+                "status": UnitStatus.ARCHIVED,
+                "dirty": False,
+                "version": u.version + 1,
+                "updated_at": now,
+            }
+        )
+        path = app.save_unit(retired)
+        app.index.deactivate_probes(u.id)
+        _dirty_citing_briefs(app, [u.id])
+        app.git_store.commit(
+            f"Retire {u.id}: {u.title}\n\nRetired by {by}." + (f"\n\n{note}" if note else ""),
+            [path],
+        )
+        return retired
+
+
+def clear_regression(app: App) -> None:
+    with app.lock(), app.index.tx() as conn:
+        conn.execute("DELETE FROM meta WHERE key=?", (REGRESSION_KEY,))
+
+
+def describe_change(app: App, change: Change) -> dict[str, object]:
+    targets = [u for tid in change.target_ids if (u := app.index.get_unit(tid)) is not None]
+    return {
+        "change": change.model_dump(mode="json"),
+        "targets": [t.model_dump(mode="json") for t in targets],
+        "depends_on": (
+            dep.model_dump(mode="json")
+            if change.depends_on and (dep := app.index.get_change(change.depends_on))
+            else None
+        ),
+    }

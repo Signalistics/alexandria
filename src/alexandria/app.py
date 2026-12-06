@@ -11,10 +11,11 @@ from typing import Any
 from .config import Config, load_config
 from .errors import StoreError
 from .llm.router import LLM, LLMRouter
-from .model import Caller, LintIssue
+from .model import Caller, KnowledgeUnit, LintIssue
 from .security.acl import visible
 from .security.auth import AuthResolver
 from .store.embed import Embedder, build_embedder
+from .store.git_store import GitStore
 from .store.index import Index
 from .store.vectors import (
     VectorPoint,
@@ -39,6 +40,8 @@ class App:
         self.cfg = cfg
         self.data_dir = cfg.resolved_data_dir
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.git_store = GitStore(self.data_dir / "distilled")
+        self.git_store.init()
         self.index = Index(self.data_dir / "index.db")
         self.embedder: Embedder = embedder or build_embedder(cfg.embedding)
         self.vectors: VectorStore = vectors or build_vector_store(cfg.vector_store, self.index)
@@ -85,10 +88,40 @@ class App:
             if issue.source in visible_sources
         ]
 
+    def save_unit(self, unit: KnowledgeUnit) -> Path:
+        """Persist a Layer 2 unit to the git store, SQLite index, and active VectorStore."""
+        path = self.git_store.write(unit)
+        vec = self.embedder.embed([unit.embed_text()])[0]
+        if self.cfg.vector_store.backend != "sqlite":
+            self.vectors.upsert([VectorPoint(id=unit.id, layer="unit", vector=vec, payload=unit_payload(unit))])
+        self.index.upsert_unit(unit, vec)
+        return path
+
     def reindex(self) -> dict[str, int]:
-        """Reset the vector collection and re-embed all stored chunks and units."""
+        """Reset the vector collection and rebuild Layer 2 from git + re-embed all chunks and units."""
         with self.lock():
             self.vectors.reset()
+            # Sync canonical git-backed distilled units into SQLite, pruning ghost units removed from git.
+            git_units = list(self.git_store.iter_units())
+            git_ids = {u.id for u in git_units}
+            for existing_u in self.index.list_units():
+                if existing_u.id not in git_ids:
+                    self.index.delete_unit(existing_u.id)
+
+            for git_unit in git_units:
+                existing = self.index.get_unit(git_unit.id)
+                if existing is not None:
+                    git_unit.dirty = existing.dirty
+                else:
+                    # Recompute dirty flag against Layer 1 documents when rebuilding into a fresh DB.
+                    doc_refs = [s for s in git_unit.sources if not s.doc_id.startswith(("signal:", "unit:"))]
+                    git_unit.dirty = any(
+                        (d := self.index.get_document(s.doc_id, include_traces=True)) is None
+                        or (bool(s.doc_hash) and d.content_hash != s.doc_hash)
+                        for s in doc_refs
+                    )
+                self.index.upsert_unit(git_unit, None)
+
             chunks = self.index.all_chunks()
             if chunks:
                 vecs = self.embedder.embed([c.text for c in chunks])

@@ -29,3 +29,11 @@ class LLMError(AlexandriaError):
 
 class LLMTruncated(LLMError):
     """Model output was truncated at token limit."""
+
+
+class ReviewError(AlexandriaError):
+    """Review gate or change-application error."""
+
+
+class StaleChange(ReviewError):
+    """Target unit changed version or status after the change was decided."""

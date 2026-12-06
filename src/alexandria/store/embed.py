@@ -36,6 +36,8 @@ def _l2_normalize(vec: Vector) -> Vector:
 class HashEmbedder:
     """Deterministic local feature-hashing embedder (zero external dependencies)."""
 
+    is_semantic: bool = False
+
     def __init__(self, dimensions: int = 384) -> None:
         self.dimensions = dimensions
 
@@ -63,6 +65,8 @@ class HashEmbedder:
 
 class ApiEmbedder:
     """OpenAI-compatible `/embeddings` client (TEI, Ollama, vLLM, LiteLLM, hosted APIs)."""
+
+    is_semantic: bool = True
 
     def __init__(
         self,
@@ -111,6 +115,8 @@ class ApiEmbedder:
 
 class FastEmbedder:
     """Local ONNX sentence embeddings via optional `fastembed`."""
+
+    is_semantic: bool = True
 
     def __init__(self, cfg: EmbeddingConfig) -> None:
         try:

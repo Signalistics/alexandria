@@ -183,11 +183,7 @@ def lint_vault(
     mtimes: dict[str, float] = {}
 
     for dirpath, dirs, names in os.walk(root):
-        dirs[:] = [
-            d
-            for d in dirs
-            if d not in _SKIP_DIRS and not d.startswith(".") and not d.startswith("_")
-        ]
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".") and not d.startswith("_")]
         for name in names:
             if name.startswith(".") or is_secret_file(name):
                 continue

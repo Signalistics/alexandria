@@ -13,17 +13,26 @@ from rich.table import Table
 
 from .app import open_app
 from .config import default_config_yaml
-from .ingest.wake import run_wake
-from .model import EVERYONE, Role, new_id
+from .export import export_dream, export_okf, export_skills
+from .ingest.drops import save_drop
+from .ingest.traces import import_claude_mem_db
+from .ingest.wake import WakeReport, _ingest_document, _scrub_document, run_wake
+from .model import EVERYONE, ChangeStatus, Role, new_id
 from .security.auth import generate_key, hash_key, normalize_caller_groups
 from .serve.answer import ask as run_ask
 from .serve.api import create_app
 from .serve.mcp_server import build_mcp_server
+from .sleep.cycle import run_sleep
+from .sleep.review import approve, clear_regression, describe_change, reject, retire_unit, verify_unit
 from .store.search import SearchFilters, hybrid_search
 
 cli = typer.Typer(name="alexandria", no_args_is_help=True, help="Alexandria Knowledge & RAG Engine")
 keys_cli = typer.Typer(name="keys", no_args_is_help=True, help="Manage scoped API keys")
+review_cli = typer.Typer(name="review", no_args_is_help=True, help="Review pending distilled knowledge changes")
+export_cli = typer.Typer(name="export", no_args_is_help=True, help="Export distilled knowledge")
 cli.add_typer(keys_cli, name="keys")
+cli.add_typer(review_cli, name="review")
+cli.add_typer(export_cli, name="export")
 
 console = Console()
 
@@ -246,6 +255,247 @@ def cmd_keys_revoke(
         else:
             console.print(f"[red]No such key:[/red] {key_id}")
             raise typer.Exit(code=1)
+    finally:
+        app.close()
+
+
+@cli.command("sleep")
+def cmd_sleep(
+    max_chunks: int | None = typer.Option(None, "--max-chunks"),
+    no_briefs: bool = typer.Option(False, "--no-briefs"),
+    no_rehearsal: bool = typer.Option(False, "--no-rehearsal"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Run one 7-stage sleep curation pass."""
+    app = open_app(config)
+    try:
+        rep = run_sleep(
+            app,
+            max_chunks=max_chunks,
+            briefs=not no_briefs,
+            rehearsal=not no_rehearsal,
+            progress=console.print,
+        )
+        console.print_json(json.dumps(rep.stats(), indent=2, default=str))
+    finally:
+        app.close()
+
+
+@cli.command("drop")
+def cmd_drop(
+    file: Path | None = typer.Option(None, "--file", "-f", help="Path to a text/Markdown file to drop"),
+    text: str | None = typer.Option(None, "--text", help="Inline text to capture"),
+    title: str | None = typer.Option(None, "--title"),
+    source_url: str | None = typer.Option(None, "--url"),
+    subject: str = typer.Option("general", "--subject"),
+    groups: str = typer.Option(EVERYONE, "--acl"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Push an external note/article drop into Alexandria with drift detection."""
+    body = file.read_text(encoding="utf-8", errors="replace") if file else (text or "")
+    if not body.strip():
+        console.print("[red]Provide --file or --text[/red]")
+        raise typer.Exit(code=1)
+    app = open_app(config)
+    try:
+        res = save_drop(
+            app,
+            text=body,
+            title=title or (file.stem if file else None),
+            source_url=source_url,
+            subject=subject,
+            acl=[g.strip() for g in groups.split(",") if g.strip()],
+            reporter="cli",
+        )
+        console.print_json(json.dumps(res.__dict__, indent=2))
+    finally:
+        app.close()
+
+
+@cli.command("import-claude-mem")
+def cmd_import_claude_mem(
+    db_path: Path = typer.Argument(..., help="Path to frozen claude-mem SQLite DB"),
+    subject: str = typer.Option("general", "--subject"),
+    limit: int | None = typer.Option(None, "--limit"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Import observations from a frozen claude-mem SQLite DB into the review-only sleep buffer."""
+    app = open_app(config)
+    try:
+        docs = import_claude_mem_db(db_path, subject=subject, limit=limit)
+        rep = WakeReport()
+        with app.lock():
+            existing = app.index.document_hashes("claude-mem")
+            for doc in docs:
+                clean, redacted = _scrub_document(doc)
+                if existing.get(clean.id) == clean.content_hash:
+                    rep.docs_unchanged += 1
+                    continue
+                rep.secrets_redacted += redacted
+                _ingest_document(app, clean, rep)
+                rep.docs_added += 1
+        console.print(
+            f"Imported {rep.docs_added} claude-mem observations ({rep.docs_unchanged} unchanged, "
+            f"{rep.chunks_written} chunks, {rep.secrets_redacted} secrets scrubbed) for review-only sleep."
+        )
+    finally:
+        app.close()
+
+
+@review_cli.command("list")
+def cmd_review_list(config: Path | None = typer.Option(None, "--config", "-c")) -> None:
+    """List pending distilled knowledge changes awaiting review."""
+    app = open_app(config)
+    try:
+        pending = app.index.list_changes(status=ChangeStatus.PENDING)
+        if not pending:
+            console.print("[green]No pending changes.[/green]")
+            return
+        for c in pending:
+            q = " [QUARANTINED]" if c.quarantine else ""
+            console.print(f"{c.id}  {c.op.value:<10}  conf={c.confidence:.2f}{q}  {c.title}")
+    finally:
+        app.close()
+
+
+@review_cli.command("show")
+def cmd_review_show(
+    change_id: str = typer.Argument(...),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Show one pending change side-by-side with its target unit(s)."""
+    app = open_app(config)
+    try:
+        chg = app.index.get_change(change_id)
+        if chg is None:
+            console.print(f"[red]No change {change_id}[/red]")
+            raise typer.Exit(code=1)
+        console.print_json(json.dumps(describe_change(app, chg), indent=2, default=str))
+    finally:
+        app.close()
+
+
+@review_cli.command("approve")
+def cmd_review_approve(
+    change_id: str = typer.Argument(...),
+    by: str = typer.Option("cli-reviewer", "--by"),
+    note: str | None = typer.Option(None, "--note"),
+    redact_trace_quotes: bool = typer.Option(False, "--redact-trace-quotes"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Approve a pending change and commit it to the distilled git store."""
+    app = open_app(config)
+    try:
+        chg = approve(app, change_id, by=by, note=note, redact_trace_quotes=redact_trace_quotes)
+        console.print(f"[green]Approved[/green] {chg.id}: {chg.title}")
+    finally:
+        app.close()
+
+
+@review_cli.command("reject")
+def cmd_review_reject(
+    change_id: str = typer.Argument(...),
+    by: str = typer.Option("cli-reviewer", "--by"),
+    note: str | None = typer.Option(None, "--note"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Reject a pending change."""
+    app = open_app(config)
+    try:
+        chg = reject(app, change_id, by=by, note=note)
+        console.print(f"[yellow]Rejected[/yellow] {chg.id}")
+    finally:
+        app.close()
+
+
+@review_cli.command("clear-regression")
+def cmd_review_clear_regression(config: Path | None = typer.Option(None, "--config", "-c")) -> None:
+    """Clear an open retention regression lock so auto-apply can resume."""
+    app = open_app(config)
+    try:
+        clear_regression(app)
+        console.print("[green]Cleared retention regression lock.[/green]")
+    finally:
+        app.close()
+
+
+@cli.command("verify")
+def cmd_verify(
+    unit_id: str = typer.Argument(...),
+    by: str = typer.Option("cli-reviewer", "--by"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Confirm a distilled unit is still true."""
+    app = open_app(config)
+    try:
+        u = verify_unit(app, unit_id, by=by)
+        console.print(f"[green]Verified[/green] {u.id} (v{u.version}): {u.title}")
+    finally:
+        app.close()
+
+
+@cli.command("retire")
+def cmd_retire(
+    unit_id: str = typer.Argument(...),
+    by: str = typer.Option("cli-reviewer", "--by"),
+    note: str | None = typer.Option(None, "--note"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Archive/retire a distilled unit."""
+    app = open_app(config)
+    try:
+        u = retire_unit(app, unit_id, by=by, note=note)
+        console.print(f"[yellow]Retired[/yellow] {u.id}: {u.title}")
+    finally:
+        app.close()
+
+
+@export_cli.command("okf")
+def cmd_export_okf(
+    out_dir: Path = typer.Argument(...),
+    include_history: bool = typer.Option(False, "--include-history"),
+    groups: str = typer.Option(EVERYONE, "--as"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Export visible units as an Open Knowledge Format (OKF v0.3) JSON bundle."""
+    app = open_app(config)
+    try:
+        res = export_okf(
+            app,
+            out_dir,
+            groups=[g.strip() for g in groups.split(",") if g.strip()],
+            include_history=include_history,
+        )
+        console.print_json(json.dumps(res, indent=2))
+    finally:
+        app.close()
+
+
+@export_cli.command("skills")
+def cmd_export_skills(
+    out_dir: Path = typer.Argument(...),
+    groups: str = typer.Option(EVERYONE, "--as"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Export active procedure units as Agent Skills folders."""
+    app = open_app(config)
+    try:
+        res = export_skills(app, out_dir, groups=[g.strip() for g in groups.split(",") if g.strip()])
+        console.print_json(json.dumps(res, indent=2))
+    finally:
+        app.close()
+
+
+@export_cli.command("dream")
+def cmd_export_dream(
+    out_path: Path = typer.Argument(...),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Export everyone-visible Q&A JSONL for optional weight consolidation."""
+    app = open_app(config)
+    try:
+        res = export_dream(app, out_path)
+        console.print_json(json.dumps(res, indent=2))
     finally:
         app.close()
 

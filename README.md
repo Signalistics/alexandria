@@ -11,6 +11,17 @@ humans and AI agents over MCP (Streamable HTTP and stdio), REST, and CLI.
   `[[wikilinks]]`, `reference/` vs `plans/` vs `records/` vs `inbox/` lifecycle buckets,
   `superseded_by`, `review_after`) and general document libraries (`.md`, `.txt`, `.rst`, `.pdf`,
   `.docx`, `.html`) read-only.
+- **Parallel distilled knowledge layer:** maintains an auditor-friendly, git-backed store of
+  atomic Markdown units (`fact`, `lesson`, `decision`, `procedure`, `glossary`, `brief`) grounded
+  by verbatim quotes and `doc_hash`/`chunk_id` citations, without modifying your canonical files.
+- **Wake/Sleep curation & review gate:** runs a 7-stage sleep cycle (triage, extract, consolidate,
+  review, anticipate topic briefs, rehearse probes & drift checks, git commit) with configurable
+  per-bucket `distill_policy` (`auto`/`review`/`skip`), version-pinned human review, and
+  background scheduling.
+- **Traces, drops & portable exports:** ingests condensed agent transcripts (Antigravity, Claude
+  Code, OMP, generic JSONL, plus incremental `claude-mem` SQLite import) and push-only `drop`
+  notes, and exports Open Knowledge Format (`okf`), `SKILL.md` bundles, and compact `dream`
+  summaries.
 - **Built-in vault upkeep:** reports broken or ambiguous wikilinks, contested notes, overdue
   reference reviews, missing front matter, two-way supersede mismatches, and stuck inbox files
   (`lint_profile: obsidian | alexandria | off`).
@@ -40,10 +51,17 @@ uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
 # Ingest documents (read-only, zero LLM calls)
 .venv/bin/alexandria ingest
 
-# Search, inspect upkeep, or serve over REST + MCP
+# Search, ask with citations, inspect upkeep, or distill new knowledge
 .venv/bin/alexandria search "deployment rollback"
+.venv/bin/alexandria ask "how do we roll back a deploy?"
+.venv/bin/alexandria sleep --max-chunks 24
+.venv/bin/alexandria review list
 .venv/bin/alexandria lint
 .venv/bin/alexandria serve
+
+# Push a quick note or export distilled knowledge
+.venv/bin/alexandria drop --title "Release note" --subject ops --text "..."
+.venv/bin/alexandria export --format okf --out ./export-okf
 ```
 
 ## Connecting AI Agents (MCP)

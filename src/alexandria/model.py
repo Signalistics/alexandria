@@ -76,6 +76,23 @@ class SignalStatus(StrEnum):
     DISMISSED = "dismissed"
 
 
+class Op(StrEnum):
+    ADD = "ADD"
+    MERGE = "MERGE"
+    UPDATE = "UPDATE"
+    SUPERSEDE = "SUPERSEDE"
+    CONTRADICT = "CONTRADICT"
+    NOOP = "NOOP"
+    ARCHIVE = "ARCHIVE"
+
+
+class ChangeStatus(StrEnum):
+    PENDING = "pending"
+    APPLIED = "applied"
+    REJECTED = "rejected"
+    STALE = "stale"
+
+
 class Caller(BaseModel):
     """Authenticated identity attached to an API, MCP, or CLI call."""
 
@@ -265,4 +282,85 @@ class Signal(BaseModel):
     doc_id: str | None = None
     reporter: str = "anonymous"
     acl: list[str] = Field(default_factory=lambda: [EVERYONE])
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class Candidate(BaseModel):
+    """Grounded extraction candidate produced during sleep stage 2 before consolidation."""
+
+    kind: UnitKind
+    title: str
+    body: str
+    subject: str = "general"
+    topics: list[str] = Field(default_factory=list)
+    entities: list[str] = Field(default_factory=list)
+    sources: list[SourceRef] = Field(default_factory=list)
+    confidence: float = 0.5
+    acl: list[str] = Field(default_factory=lambda: [EVERYONE])
+    valid_from: datetime | None = None
+    quarantine: bool = False
+    distill_mode: DistillMode = DistillMode.AUTO
+    from_signal: str | None = None
+    target_hint: str | None = None
+    generated_by: str | None = None
+
+    def newest_date(self) -> datetime | None:
+        dates = [s.timestamp for s in self.sources if s.timestamp is not None]
+        if self.valid_from is not None:
+            dates.append(self.valid_from)
+        return max(dates) if dates else None
+
+    def to_unit(self) -> KnowledgeUnit:
+        return KnowledgeUnit(
+            kind=self.kind,
+            title=self.title,
+            body=self.body,
+            subject=self.subject,
+            topics=list(self.topics),
+            entities=list(self.entities),
+            sources=list(self.sources),
+            status=UnitStatus.ACTIVE,
+            valid_from=self.valid_from,
+            confidence=self.confidence,
+            acl=list(self.acl),
+            generated_by=self.generated_by,
+        )
+
+
+class Change(BaseModel):
+    """Proposed or applied mutation to Layer 2 distilled knowledge, pinning target versions."""
+
+    id: str = Field(default_factory=lambda: new_id("chg"))
+    run_id: str
+    op: Op
+    status: ChangeStatus = ChangeStatus.PENDING
+    needs_review: bool = True
+    unit: KnowledgeUnit | None = None
+    target_ids: list[str] = Field(default_factory=list)
+    target_versions: dict[str, int] = Field(default_factory=dict)
+    depends_on: str | None = None
+    rationale: str = ""
+    confidence: float = 0.5
+    signal_id: str | None = None
+    quarantine: bool = False
+    distill_mode: DistillMode = DistillMode.AUTO
+    created_at: datetime = Field(default_factory=utcnow)
+    decided_at: datetime | None = None
+    decided_by: str | None = None
+    note: str | None = None
+
+    @property
+    def title(self) -> str:
+        return self.unit.title if self.unit is not None else (self.target_ids[0] if self.target_ids else self.id)
+
+
+class Probe(BaseModel):
+    """Retention rehearsal probe generated for an active Layer 2 unit."""
+
+    id: str = Field(default_factory=lambda: new_id("pr"))
+    unit_id: str
+    unit_version: int
+    question: str
+    answer: str
+    active: bool = True
     created_at: datetime = Field(default_factory=utcnow)

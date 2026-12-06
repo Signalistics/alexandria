@@ -1,0 +1,316 @@
+"""Sleep stage 3 — consolidation with date, ACL, and number-preservation guards.
+
+Adapted from Santhosraj/distill (MIT).
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import re
+from typing import TYPE_CHECKING
+
+from ..model import (
+    ADMIN,
+    Candidate,
+    Change,
+    KnowledgeUnit,
+    Op,
+    SourceRef,
+    UnitKind,
+    UnitStatus,
+    utcnow,
+)
+from ..security import acl as acl_mod
+from ..store.embed import Vector
+from ..store.vectors import SearchFilters
+from .prompts import CONSOLIDATE_SYSTEM, consolidation_schema
+
+if TYPE_CHECKING:
+    from ..app import App
+
+_NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_STEP = re.compile(r"(?:^|(?<=\s))\d{1,2}[.)](?=\s)")
+
+
+def _merge_sources(a: list[SourceRef], b: list[SourceRef]) -> list[SourceRef]:
+    seen = {(s.chunk_id or s.uri, s.quote) for s in a}
+    out = list(a)
+    for s in b:
+        key = (s.chunk_id or s.uri, s.quote)
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+    return out
+
+
+def _lost_numbers(candidate: str, merged: str) -> list[str]:
+    have = {n.replace(",", "") for n in _NUM.findall(_STEP.sub(" ", merged))}
+    return [n for n in _NUM.findall(_STEP.sub(" ", candidate)) if n.replace(",", "") not in have]
+
+
+def _union(a: list[str], b: list[str]) -> list[str]:
+    return list(dict.fromkeys([*a, *b]))
+
+
+def _fmt_date(d: datetime.datetime | None) -> str | None:
+    return d.strftime("%Y-%m-%d") if d is not None else None
+
+
+class Consolidator:
+    def __init__(self, app: App, run_id: str) -> None:
+        self.app = app
+        self.run_id = run_id
+        self.working: dict[str, KnowledgeUnit] = {}
+        self.vectors: dict[str, Vector] = {}
+        self.pending_owner: dict[str, str] = {}
+
+    def current(self, unit_id: str) -> KnowledgeUnit | None:
+        return self.working.get(unit_id) or self.app.index.get_unit(unit_id)
+
+    def related(self, cand: Candidate) -> list[tuple[KnowledgeUnit, float]]:
+        cfg = self.app.cfg.sleep
+        qv = self.app.embedder.embed([f"{cand.title}\n{cand.body}"])[0]
+        scored: dict[str, float] = {}
+        for h in self.app.vectors.search(
+            "unit",
+            qv,
+            [ADMIN],
+            limit=cfg.similar_k * 3,
+            min_similarity=cfg.similarity_floor,
+            filters=SearchFilters(layer="units"),
+        ):
+            scored[h.id] = h.similarity
+        for uid, vec in self.vectors.items():
+            scored[uid] = max(scored.get(uid, -1.0), float(vec @ qv))
+        if cand.target_hint:
+            scored[cand.target_hint] = 1.0
+
+        out: list[tuple[KnowledgeUnit, float]] = []
+        for uid, sim in sorted(scored.items(), key=lambda kv: -kv[1]):
+            if sim < cfg.similarity_floor and uid != cand.target_hint:
+                continue
+            u = self.current(uid)
+            if u is None or u.status != UnitStatus.ACTIVE or u.kind == UnitKind.BRIEF:
+                continue
+            out.append((u, sim))
+            if len(out) >= cfg.similar_k:
+                break
+        return out
+
+    def record(self, change: Change) -> None:
+        u = change.unit
+        pending = change.needs_review and change.op != Op.NOOP
+        if change.op in (Op.ADD, Op.MERGE, Op.UPDATE, Op.SUPERSEDE) and u is not None:
+            self._put(u)
+            if pending:
+                self.pending_owner[u.id] = change.id
+        if change.op == Op.SUPERSEDE and u is not None:
+            for tid in change.target_ids:
+                old = self.current(tid)
+                if old is not None:
+                    self._put(old.model_copy(update={"status": UnitStatus.SUPERSEDED, "superseded_by": u.id}))
+                    if pending:
+                        self.pending_owner[tid] = change.id
+
+    def _put(self, u: KnowledgeUnit) -> None:
+        self.working[u.id] = u
+        self.vectors[u.id] = self.app.embedder.embed([u.embed_text()])[0]
+
+    def _change(
+        self,
+        op: Op,
+        unit: KnowledgeUnit | None,
+        cand: Candidate,
+        targets: list[KnowledgeUnit],
+        rationale: str,
+        confidence: float,
+    ) -> Change:
+        c = Change(
+            run_id=self.run_id,
+            op=op,
+            unit=unit,
+            target_ids=[t.id for t in targets],
+            target_versions={t.id: t.version for t in targets},
+            rationale=rationale,
+            confidence=confidence,
+            signal_id=cand.from_signal,
+            quarantine=cand.quarantine,
+            distill_mode=cand.distill_mode,
+        )
+        if cand.quarantine:
+            c.rationale = (
+                "QUARANTINED: source contains text addressed to AI systems (possible prompt injection). " + c.rationale
+            )
+        for t in targets:
+            owner = self.pending_owner.get(t.id)
+            if owner is not None:
+                c.depends_on = owner
+                break
+        return c
+
+    def decide(self, cand: Candidate) -> Change:
+        related = self.related(cand)
+        if not related:
+            return self._change(Op.ADD, cand.to_unit(), cand, [], "nothing similar in distilled store", cand.confidence)
+
+        payload = {
+            "candidate": {
+                "kind": cand.kind.value,
+                "subject": cand.subject,
+                "title": cand.title,
+                "body": cand.body,
+                "evidence_date": _fmt_date(cand.newest_date()),
+                "sources": [s.title or s.uri for s in cand.sources],
+            },
+            "existing": [
+                {
+                    "id": u.id,
+                    "kind": u.kind.value,
+                    "subject": u.subject,
+                    "title": u.title,
+                    "body": u.body,
+                    "evidence_date": _fmt_date(u.newest_source_date()),
+                    "n_sources": len(u.sources),
+                    "similarity": round(sim, 3),
+                }
+                for u, sim in related
+            ],
+        }
+        by_id = {u.id: u for u, _ in related}
+        out = self.app.llm.json(
+            "strong",
+            CONSOLIDATE_SYSTEM.format(name=self.app.cfg.name),
+            json.dumps(payload, indent=1, ensure_ascii=False),
+            consolidation_schema(list(by_id)),
+            purpose="consolidate",
+        )
+        op = Op(out.op)
+        targets = [by_id[t] for t in dict.fromkeys(out.target_ids) if t in by_id]
+        rationale = out.rationale.strip()
+        conf = min(1.0, max(0.0, out.confidence)) * 0.5 + cand.confidence * 0.5
+        sim_of = {u.id: s for u, s in related}
+
+        if op in (Op.MERGE, Op.UPDATE) and not targets:
+            return self._change(
+                Op.ADD,
+                cand.to_unit(),
+                cand,
+                [],
+                f"model chose {op.value} without naming a target; kept separate. {rationale}",
+                conf,
+            )
+        if op in (Op.SUPERSEDE, Op.CONTRADICT) and not targets:
+            targets = [related[0][0]]
+            rationale = f"(target inferred: most similar unit) {rationale}"
+            conf *= 0.8
+        if op in (Op.MERGE, Op.UPDATE):
+            floor = self.app.cfg.sleep.merge_similarity
+            if sim_of.get(targets[0].id, 0.0) < floor:
+                return self._change(
+                    Op.ADD,
+                    cand.to_unit(),
+                    cand,
+                    [],
+                    f"similarity {sim_of.get(targets[0].id, 0.0):.2f} < {floor}; kept separate. {rationale}",
+                    conf,
+                )
+        if op == Op.NOOP:
+            draft = cand.to_unit().model_copy(update={"status": UnitStatus.DRAFT})
+            return self._change(Op.NOOP, draft, cand, targets, rationale, conf)
+        if op == Op.ADD:
+            return self._change(Op.ADD, cand.to_unit(), cand, [], rationale, conf)
+
+        target = targets[0]
+
+        # 1. Audience / ACL guard FIRST across ALL targets: never leak or widen/narrow visibility.
+        if any(not acl_mod.same_audience(t.acl, cand.acl) for t in targets):
+            if op == Op.MERGE and acl_mod.covers(target.acl, cand.acl):
+                draft = cand.to_unit().model_copy(update={"status": UnitStatus.DRAFT})
+                return self._change(
+                    Op.NOOP,
+                    draft,
+                    cand,
+                    [target],
+                    f"already known to a wider audience via {target.id}",
+                    conf,
+                )
+            if op in (Op.MERGE, Op.UPDATE):
+                return self._change(
+                    Op.ADD,
+                    cand.to_unit(),
+                    cand,
+                    [],
+                    f"related to {target.id} but different audience; kept separate. {rationale}",
+                    conf,
+                )
+            op = Op.CONTRADICT
+            rationale = f"audiences differ from target(s); needs human decision. {rationale}"
+
+        # 2. Date guard across ALL targets: older evidence never overwrites or supersedes newer units.
+        cand_date = cand.newest_date()
+        newer_targets = [
+            t
+            for t in targets
+            if cand_date is not None and (ud := t.newest_source_date()) is not None and cand_date < ud
+        ]
+        if newer_targets:
+            newest = max(newer_targets, key=lambda t: t.newest_source_date() or cand_date)  # type: ignore[arg-type]
+            if op in (Op.SUPERSEDE, Op.CONTRADICT, Op.UPDATE) or (op == Op.MERGE and (out.body or "").strip()):
+                hist = cand.to_unit().model_copy(update={"status": UnitStatus.SUPERSEDED, "superseded_by": newest.id})
+                return self._change(
+                    Op.ADD,
+                    hist,
+                    cand,
+                    [],
+                    f"historical: evidence ({_fmt_date(cand_date)}) predates current unit {newest.id} "
+                    f"({_fmt_date(newest.newest_source_date())}); filed as superseded. {rationale}",
+                    conf,
+                )
+
+        now = utcnow()
+        if op in (Op.MERGE, Op.UPDATE):
+            body = (out.body or "").strip() or target.body
+            if op == Op.UPDATE and not (out.body or "").strip():
+                op = Op.MERGE
+            lost_cand = _lost_numbers(cand.body, body)
+            lost_target = _lost_numbers(target.body, body)
+            if lost_cand or lost_target:
+                dropped_list = list(dict.fromkeys([*lost_cand, *lost_target]))
+                return self._change(
+                    Op.ADD,
+                    cand.to_unit(),
+                    cand,
+                    [],
+                    f"merging into {target.id} would drop {', '.join(dropped_list)}; kept separate. {rationale}",
+                    conf,
+                )
+            unit = target.model_copy(
+                update={
+                    "title": (out.title or "").strip() or target.title if op == Op.UPDATE else target.title,
+                    "body": body,
+                    "sources": _merge_sources(target.sources, cand.sources),
+                    "topics": _union(target.topics, cand.topics)[:5],
+                    "entities": _union(target.entities, cand.entities)[:15],
+                    "confidence": max(target.confidence, cand.confidence),
+                    "dirty": False,
+                    "version": target.version + 1,
+                    "updated_at": now,
+                    "generated_by": (
+                        self.app.llm.model_id("strong", "consolidate")
+                        if (out.body or "").strip()
+                        else target.generated_by
+                    ),
+                }
+            )
+            return self._change(op, unit, cand, [target], rationale, conf)
+
+        # SUPERSEDE or CONTRADICT
+        challenger = cand.to_unit()
+        if out.title and out.title.strip():
+            challenger.title = out.title.strip()
+        if op == Op.SUPERSEDE:
+            challenger.supersedes = [t.id for t in targets]
+            return self._change(Op.SUPERSEDE, challenger, cand, targets, rationale, conf)
+        challenger.status = UnitStatus.DRAFT
+        return self._change(Op.CONTRADICT, challenger, cand, [target], rationale, conf)
