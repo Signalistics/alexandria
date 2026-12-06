@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from ..model import Chunk, RawDocument, sha256
 from ..security.injection import suspicious
 from ..security.scrub import scrub, scrub_mapping
@@ -86,11 +88,17 @@ def _ingest_document(app: App, clean_doc: RawDocument, report: WakeReport) -> No
             )
         )
 
-    vecs = app.embedder.embed([c.text for c in chunks]) if chunks else []
+    if not chunks:
+        vecs = []
+    elif clean_doc.connector == "traces":
+        # Raw traces are permanently excluded from search; skip unnecessary neural embedding work.
+        vecs = [np.zeros(app.embedder.dimensions, dtype=np.float32) for _ in chunks]
+    else:
+        vecs = app.embedder.embed([c.text for c in chunks])
 
     # Upsert external vectors BEFORE advancing documents.content_hash in SQLite so transient
     # vector-store errors never leave a document marked up-to-date while missing its vectors.
-    if chunks and app.cfg.vector_store.backend != "sqlite":
+    if chunks and clean_doc.connector != "traces" and app.cfg.vector_store.backend != "sqlite":
         app.vectors.upsert(
             [
                 VectorPoint(id=c.id, layer="chunk", vector=v, payload=chunk_payload(c))
