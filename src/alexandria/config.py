@@ -1,0 +1,286 @@
+"""YAML + environment configuration for Alexandria."""
+
+from __future__ import annotations
+
+import fnmatch
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field
+
+from .errors import ConfigError
+from .model import EVERYONE, DistillMode, Role, TrustLevel
+
+DEFAULT_VAULT_DISTILL_POLICY: dict[str, DistillMode] = {
+    "reference": DistillMode.AUTO,
+    "records": DistillMode.AUTO,
+    "plans": DistillMode.REVIEW,
+    "inbox": DistillMode.REVIEW,
+    "other": DistillMode.REVIEW,
+}
+
+
+class SourceConfig(BaseModel):
+    name: str
+    type: Literal["vault", "library", "traces", "drops"]
+    path: str = ""
+    acl: list[str] = Field(default_factory=lambda: [EVERYONE])
+    subject_mode: Literal["folder", "fixed"] = "folder"
+    subject: str = "general"
+    trust: TrustLevel | None = None
+    distill: bool = True
+    distill_policy: dict[str, DistillMode] = Field(default_factory=dict)
+    lint_profile: Literal["obsidian", "alexandria", "off"] = "obsidian"
+    review_days: int = 90
+    inbox_days: int = 7
+    frozen: list[str] = Field(default_factory=list)
+    nested_projects: list[str] = Field(default_factory=list)
+    ignore: list[str] = Field(default_factory=list)
+    include: list[str] = Field(default_factory=list)
+    options: dict[str, Any] = Field(default_factory=dict)
+
+    def resolved_trust(self) -> TrustLevel:
+        if self.trust is not None:
+            return self.trust
+        if self.type == "traces":
+            return TrustLevel.TRACE
+        if self.type == "drops":
+            return TrustLevel.EXTERNAL
+        return TrustLevel.INTERNAL
+
+    def resolve_distill_mode(
+        self,
+        *,
+        bucket: str,
+        rel_path: str,
+        superseded: bool = False,
+        archived: bool = False,
+        contested: bool = False,
+        frozen: bool = False,
+    ) -> DistillMode:
+        """Resolve whether a document is eligible for auto-distill, review-only, or skip."""
+        if not self.distill or superseded or archived or contested or frozen:
+            return DistillMode.SKIP
+        if self.resolved_trust() in (TrustLevel.TRACE, TrustLevel.EXTERNAL):
+            return DistillMode.REVIEW
+        # Explicit path-glob overrides take precedence over bucket rules.
+        for pattern, mode in self.distill_policy.items():
+            if ("/" in pattern or "*" in pattern) and fnmatch.fnmatch(rel_path, pattern):
+                return mode
+        if bucket in self.distill_policy:
+            return self.distill_policy[bucket]
+        if self.type == "vault":
+            return DEFAULT_VAULT_DISTILL_POLICY.get(bucket, DistillMode.REVIEW)
+        return DistillMode.AUTO
+
+
+class ProviderConfig(BaseModel):
+    base_url: str = "http://127.0.0.1:11434/v1"
+    api: Literal["auto", "openai", "ollama"] = "auto"
+    api_key_env: str | None = None
+    structured: Literal["json_schema", "json_object", "prompt"] = "json_schema"
+    timeout_s: float = 120.0
+    num_ctx: int = 8192
+    think: bool = False
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+
+    def api_key(self) -> str | None:
+        if not self.api_key_env:
+            return None
+        val = os.environ.get(self.api_key_env, "").strip()
+        return val or None
+
+    def resolved_api(self) -> Literal["openai", "ollama"]:
+        if self.api != "auto":
+            return self.api
+        if ":11434" in self.base_url:
+            return "ollama"
+        return "openai"
+
+
+class ModelRef(BaseModel):
+    provider: str = "default"
+    model: str
+
+    @property
+    def id(self) -> str:
+        return self.model if self.provider == "default" else f"{self.model}@{self.provider}"
+
+
+class LLMConfig(BaseModel):
+    base_url: str = "http://127.0.0.1:11434/v1"
+    api: Literal["auto", "openai", "ollama"] = "auto"
+    api_key_env: str | None = None
+    structured: Literal["json_schema", "json_object", "prompt"] = "json_schema"
+    timeout_s: float = 120.0
+    num_ctx: int = 8192
+    think: bool = False
+    temperature: float = 0.1
+    max_tokens: int = 2048
+    providers: dict[str, ProviderConfig] = Field(default_factory=dict)
+    models: dict[str, str | ModelRef] = Field(
+        default_factory=lambda: {"fast": "qwen3:4b", "strong": "qwen3:8b", "answer": "qwen3:8b"}
+    )
+    routes: dict[str, str] = Field(default_factory=dict)
+
+    def provider(self, name: str) -> ProviderConfig:
+        if name == "default":
+            return ProviderConfig(
+                base_url=self.base_url,
+                api=self.api,
+                api_key_env=self.api_key_env,
+                structured=self.structured,
+                timeout_s=self.timeout_s,
+                num_ctx=self.num_ctx,
+                think=self.think,
+            )
+        if name not in self.providers:
+            raise ConfigError(f"unknown LLM provider: {name!r}")
+        return self.providers[name]
+
+    def role_for(self, default_role: str, purpose: str) -> str:
+        return self.routes.get(purpose, default_role)
+
+    def resolve_model(self, role: str, purpose: str) -> ModelRef:
+        target_role = self.role_for(role, purpose)
+        if target_role not in self.models:
+            raise ConfigError(f"unknown LLM role {target_role!r} (for purpose {purpose!r})")
+        spec = self.models[target_role]
+        if isinstance(spec, ModelRef):
+            return spec
+        if "@" in spec:
+            model_name, prov = spec.rsplit("@", 1)
+            return ModelRef(provider=prov, model=model_name)
+        return ModelRef(provider="default", model=spec)
+
+
+class EmbeddingConfig(BaseModel):
+    provider: Literal["hash", "api", "fastembed"] = "hash"
+    base_url: str = "http://127.0.0.1:11434/v1"
+    api_key_env: str | None = None
+    model: str = "nomic-embed-text"
+    dimensions: int = 384
+    query_prefix: str = ""
+    document_prefix: str = ""
+    timeout_s: float = 60.0
+
+    def api_key(self) -> str | None:
+        if not self.api_key_env:
+            return None
+        val = os.environ.get(self.api_key_env, "").strip()
+        return val or None
+
+
+class VectorStoreConfig(BaseModel):
+    backend: Literal["sqlite", "qdrant"] = "sqlite"
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_api_key_env: str | None = None
+    collection: str = "alexandria"
+
+
+class ApiKeyEntry(BaseModel):
+    name: str
+    key_env: str
+    groups: list[str] = Field(default_factory=lambda: [EVERYONE])
+    role: Role = Role.READER
+
+
+class ProxyAuthConfig(BaseModel):
+    user_header: str = "Remote-User"
+    groups_header: str = "Remote-Groups"
+    trusted_proxies: list[str] = Field(default_factory=lambda: ["127.0.0.1", "::1"])
+    default_role: Role = Role.READER
+    reviewer_groups: list[str] = Field(default_factory=lambda: ["reviewers"])
+    admin_users: list[str] = Field(default_factory=list)
+    admin_groups: list[str] = Field(default_factory=lambda: ["admins"])
+
+
+class AuthConfig(BaseModel):
+    mode: Literal["none", "api_keys", "proxy"] = "none"
+    api_keys: list[ApiKeyEntry] = Field(default_factory=list)
+    proxy: ProxyAuthConfig = Field(default_factory=ProxyAuthConfig)
+
+
+class ServeConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8780
+    default_groups: list[str] = Field(default_factory=lambda: [EVERYONE])
+    public_url: str | None = None
+
+
+class ChunkingConfig(BaseModel):
+    size: int = 1200
+    overlap: int = 150
+
+
+class Config(BaseModel):
+    name: str = "Alexandria"
+    data_dir: str = ".alexandria-data"
+    sources: list[SourceConfig] = Field(default_factory=list)
+    chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
+    vector_store: VectorStoreConfig = Field(default_factory=VectorStoreConfig)
+    auth: AuthConfig = Field(default_factory=AuthConfig)
+    serve: ServeConfig = Field(default_factory=ServeConfig)
+
+    # Set at load time so relative paths resolve against the config file directory.
+    config_dir: Path = Field(default_factory=Path.cwd, exclude=True)
+
+    def resolve_path(self, raw: str) -> Path:
+        p = Path(os.path.expanduser(raw))
+        return p if p.is_absolute() else (self.config_dir / p).resolve()
+
+    @property
+    def resolved_data_dir(self) -> Path:
+        return self.resolve_path(self.data_dir)
+
+
+def load_config(path: Path) -> Config:
+    path = path.resolve()
+    if not path.exists():
+        raise ConfigError(f"config file not found: {path}")
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as e:
+        raise ConfigError(f"invalid YAML in {path}: {e}") from e
+    if not isinstance(raw, dict):
+        raise ConfigError(f"config root must be a YAML mapping: {path}")
+    try:
+        cfg = Config.model_validate(raw)
+    except Exception as e:
+        raise ConfigError(f"invalid configuration in {path}: {e}") from e
+    cfg.config_dir = path.parent
+    return cfg
+
+
+def default_config_yaml(name: str = "Alexandria", vault_path: str = "./vault") -> str:
+    return (
+        f"name: {name}\n"
+        f"data_dir: .alexandria-data\n\n"
+        f"sources:\n"
+        f"  - name: vault\n"
+        f"    type: vault\n"
+        f"    path: {vault_path}\n"
+        f"    acl: [everyone]\n"
+        f"    lint_profile: obsidian\n"
+        f"    distill: true\n\n"
+        f"embedding:\n"
+        f"  provider: hash\n"
+        f"  dimensions: 384\n\n"
+        f"vector_store:\n"
+        f"  backend: sqlite\n\n"
+        f"llm:\n"
+        f"  base_url: http://127.0.0.1:11434/v1\n"
+        f"  models:\n"
+        f"    fast: qwen3:4b\n"
+        f"    strong: qwen3:8b\n"
+        f"    answer: qwen3:8b\n\n"
+        f"auth:\n"
+        f"  mode: none\n\n"
+        f"serve:\n"
+        f"  host: 127.0.0.1\n"
+        f"  port: 8780\n"
+    )

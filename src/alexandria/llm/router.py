@@ -1,0 +1,344 @@
+"""Model-agnostic LLM router: OpenAI `/chat/completions` + Ollama `/api/chat`, zero vendor SDKs.
+
+Adapted from Santhosraj/distill (MIT): per-step role routing, graceful structured-output step-down
+(`json_schema` -> `json_object` -> `prompt` + 1 repair round), `<think>` stripping, and SQLite cache.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any, Protocol, TypeVar
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from ..config import LLMConfig, ModelRef, ProviderConfig
+from ..errors import LLMError, LLMTruncated
+from ..model import sha256
+from ..store.index import Index
+
+T = TypeVar("T", bound=BaseModel)
+
+_THINK = re.compile(r"<think>.*?</think>", re.S)
+_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.M)
+_STRUCTURED_LEVELS = ["json_schema", "json_object", "prompt"]
+
+
+class TextResult(BaseModel):
+    text: str
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    latency_ms: int = 0
+
+
+class LLM(Protocol):
+    def json(
+        self,
+        role: str,
+        system: str,
+        user: str,
+        schema: type[T],
+        *,
+        purpose: str,
+        cache: bool = True,
+        max_tokens: int | None = None,
+    ) -> T: ...
+
+    def text(
+        self,
+        role: str,
+        system: str,
+        user: str,
+        *,
+        purpose: str,
+        cache: bool = False,
+        max_tokens: int | None = None,
+    ) -> TextResult: ...
+
+    def model_id(self, role: str, purpose: str) -> str: ...
+
+
+def is_outage(err: LLMError) -> bool:
+    return isinstance(err.__cause__, httpx.TransportError) or "cannot reach" in str(err)
+
+
+def clean_output(content: str) -> str:
+    content = _THINK.sub("", content)
+    if "</think>" in content:
+        content = content.rsplit("</think>", 1)[1]
+    return _FENCE.sub("", content.strip()).strip()
+
+
+def extract_json(content: str) -> str:
+    cleaned = clean_output(content)
+    if cleaned.startswith(("{", "[")):
+        return cleaned
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        return cleaned[start : end + 1]
+    return cleaned
+
+
+class Endpoint:
+    def __init__(
+        self,
+        name: str,
+        cfg: ProviderConfig,
+        defaults: LLMConfig,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.name = name
+        self.cfg = cfg
+        self.defaults = defaults
+        self.api = cfg.resolved_api()
+        self.structured = cfg.structured
+        headers = {"Content-Type": "application/json"}
+        key = cfg.api_key()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        base = cfg.base_url.rstrip("/")
+        if self.api == "ollama":
+            base = base.removesuffix("/v1")
+        self.client = httpx.Client(
+            base_url=base,
+            headers=headers,
+            timeout=cfg.timeout_s,
+            transport=transport,
+        )
+
+    def build_request(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        schema: dict[str, Any] | None,
+        max_tokens: int | None,
+    ) -> tuple[str, dict[str, Any]]:
+        limit = max_tokens or self.defaults.max_tokens
+        mode = self.structured if schema is not None else None
+        if self.api == "ollama":
+            body: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "stream": False,
+                "think": self.cfg.think,
+                "options": {
+                    "temperature": self.defaults.temperature,
+                    "num_predict": limit,
+                    "num_ctx": self.cfg.num_ctx,
+                },
+                **self.cfg.extra_body,
+            }
+            if mode == "json_schema":
+                body["format"] = schema
+            elif mode == "json_object":
+                body["format"] = "json"
+            return "/api/chat", body
+
+        body = {
+            "model": model,
+            "messages": messages,
+            "temperature": self.defaults.temperature,
+            "max_tokens": limit,
+            **self.cfg.extra_body,
+        }
+        if mode == "json_schema":
+            body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "output", "schema": schema},
+            }
+        elif mode == "json_object":
+            body["response_format"] = {"type": "json_object"}
+        return "/chat/completions", body
+
+    def parse_response(self, data: Any) -> tuple[str, str | None, dict[str, Any]]:
+        if self.api == "ollama":
+            finish = "length" if data.get("done_reason") == "length" else "stop"
+            return (
+                str((data.get("message") or {}).get("content") or ""),
+                finish,
+                {
+                    "prompt_tokens": data.get("prompt_eval_count"),
+                    "completion_tokens": data.get("eval_count"),
+                },
+            )
+        choice = data["choices"][0]
+        return (
+            str((choice.get("message") or {}).get("content") or ""),
+            choice.get("finish_reason"),
+            data.get("usage") or {},
+        )
+
+    def step_down(self) -> bool:
+        idx = _STRUCTURED_LEVELS.index(self.structured)
+        if idx + 1 >= len(_STRUCTURED_LEVELS):
+            return False
+        self.structured = _STRUCTURED_LEVELS[idx + 1]  # type: ignore[assignment]
+        return True
+
+
+class LLMRouter:
+    def __init__(
+        self,
+        cfg: LLMConfig,
+        *,
+        index: Index | None = None,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.index = index
+        self.transport = transport
+        self._endpoints: dict[str, Endpoint] = {}
+
+    def ref(self, role: str, purpose: str) -> ModelRef:
+        return self.cfg.resolve_model(role, purpose)
+
+    def model_id(self, role: str, purpose: str) -> str:
+        return self.ref(role, purpose).id
+
+    def endpoint(self, provider: str) -> Endpoint:
+        if provider not in self._endpoints:
+            self._endpoints[provider] = Endpoint(
+                provider,
+                self.cfg.provider(provider),
+                self.cfg,
+                transport=self.transport,
+            )
+        return self._endpoints[provider]
+
+    def _chat(
+        self,
+        ep: Endpoint,
+        model: str,
+        messages: list[dict[str, str]],
+        schema: dict[str, Any] | None,
+        max_tokens: int | None,
+    ) -> tuple[str, dict[str, Any], int]:
+        while True:
+            path, body = ep.build_request(model, messages, schema, max_tokens)
+            t0 = time.perf_counter()
+            try:
+                resp = ep.client.post(path, json=body)
+            except httpx.TransportError as e:
+                raise LLMError(f"cannot reach LLM provider {ep.name!r}: {e}") from e
+            latency_ms = int((time.perf_counter() - t0) * 1000)
+
+            if resp.status_code in (400, 422) and schema is not None and ep.step_down():
+                continue
+            if resp.status_code >= 400:
+                raise LLMError(f"LLM provider {ep.name!r} returned HTTP {resp.status_code}: {resp.text[:300]}")
+            try:
+                data = resp.json()
+            except Exception as e:
+                raise LLMError(f"LLM provider {ep.name!r} returned invalid JSON: {e}") from e
+            content, finish, usage = ep.parse_response(data)
+            if finish == "length":
+                raise LLMTruncated(f"model {model!r} truncated output at token limit")
+            return content, usage, latency_ms
+
+    def text(
+        self,
+        role: str,
+        system: str,
+        user: str,
+        *,
+        purpose: str,
+        cache: bool = False,
+        max_tokens: int | None = None,
+    ) -> TextResult:
+        ref = self.ref(role, purpose)
+        ep = self.endpoint(ref.provider)
+        cache_key = sha256(f"text\0{ref.id}\0{system}\0{user}") if cache else None
+        if cache_key and self.index is not None:
+            hit = self.index.get_llm_cache(cache_key)
+            if hit is not None:
+                self.index.log_llm_usage(ref.id, purpose, None, None, 0, True)
+                return TextResult(text=hit)
+
+        msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        content, usage, latency = self._chat(ep, ref.model, msgs, None, max_tokens)
+        cleaned = clean_output(content)
+        if cache_key and self.index is not None:
+            self.index.put_llm_cache(cache_key, ref.id, cleaned)
+        if self.index is not None:
+            self.index.log_llm_usage(
+                ref.id,
+                purpose,
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                latency,
+                False,
+            )
+        return TextResult(
+            text=cleaned,
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+            latency_ms=latency,
+        )
+
+    def json(
+        self,
+        role: str,
+        system: str,
+        user: str,
+        schema: type[T],
+        *,
+        purpose: str,
+        cache: bool = True,
+        max_tokens: int | None = None,
+    ) -> T:
+        ref = self.ref(role, purpose)
+        ep = self.endpoint(ref.provider)
+        json_schema = schema.model_json_schema()
+        cache_key = (
+            sha256(f"json\0{ref.id}\0{system}\0{user}\0{json.dumps(json_schema, sort_keys=True)}") if cache else None
+        )
+        if cache_key and self.index is not None:
+            hit = self.index.get_llm_cache(cache_key)
+            if hit is not None:
+                self.index.log_llm_usage(ref.id, purpose, None, None, 0, True)
+                return schema.model_validate_json(hit)
+
+        schema_hint = "\n\nReturn ONLY a JSON object matching this JSON Schema:\n" + json.dumps(
+            json_schema, ensure_ascii=False
+        )
+        msgs = [
+            {"role": "system", "content": system + schema_hint},
+            {"role": "user", "content": user},
+        ]
+        content, usage, latency = self._chat(ep, ref.model, msgs, json_schema, max_tokens)
+        raw_json = extract_json(content)
+        try:
+            parsed = schema.model_validate_json(raw_json)
+        except ValidationError as first_err:
+            # One deterministic repair round.
+            repair_msgs = [
+                *msgs,
+                {"role": "assistant", "content": content},
+                {
+                    "role": "user",
+                    "content": f"Your JSON failed validation: {first_err}. Return ONLY valid JSON matching the schema.",
+                },
+            ]
+            content2, usage2, latency2 = self._chat(ep, ref.model, repair_msgs, json_schema, max_tokens)
+            latency += latency2
+            usage = usage2 or usage
+            try:
+                parsed = schema.model_validate_json(extract_json(content2))
+            except ValidationError as second_err:
+                raise LLMError(f"structured output validation failed after repair: {second_err}") from second_err
+
+        if cache_key and self.index is not None:
+            self.index.put_llm_cache(cache_key, ref.id, parsed.model_dump_json())
+        if self.index is not None:
+            self.index.log_llm_usage(
+                ref.id,
+                purpose,
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                latency,
+                False,
+            )
+        return parsed

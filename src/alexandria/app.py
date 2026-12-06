@@ -1,0 +1,158 @@
+"""Application container: ties config, SQLite index, VectorStore, embedder, LLM router, and OS lock."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from .config import Config, load_config
+from .errors import StoreError
+from .llm.router import LLM, LLMRouter
+from .model import Caller, LintIssue
+from .security.acl import visible
+from .security.auth import AuthResolver
+from .store.embed import Embedder, build_embedder
+from .store.index import Index
+from .store.vectors import (
+    VectorPoint,
+    VectorStore,
+    build_vector_store,
+    chunk_payload,
+    unit_payload,
+)
+
+
+class App:
+    """Single-process service container shared across CLI, REST, MCP, and scheduler."""
+
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        embedder: Embedder | None = None,
+        vectors: VectorStore | None = None,
+        llm: LLM | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.data_dir = cfg.resolved_data_dir
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.index = Index(self.data_dir / "index.db")
+        self.embedder: Embedder = embedder or build_embedder(cfg.embedding)
+        self.vectors: VectorStore = vectors or build_vector_store(cfg.vector_store, self.index)
+        self.llm: LLM = llm or LLMRouter(cfg.llm, index=self.index)
+        self.auth = AuthResolver(cfg.auth, default_groups=cfg.serve.default_groups)
+        self._lock_path = self.data_dir / "alexandria.lock"
+
+    def close(self) -> None:
+        self.index.close()
+
+    @contextmanager
+    def lock(self, *, blocking: bool = True) -> Iterator[None]:
+        """Cross-process OS file lock preventing concurrent ingest/sleep/reindex collisions."""
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            import fcntl
+
+            flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, flags)
+            except BlockingIOError as e:
+                raise StoreError("another Alexandria ingest/sleep process holds the lock") from e
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def visible_lint_issues(
+        self,
+        caller: Caller,
+        *,
+        source: str | None = None,
+        subject: str | None = None,
+        check: str | None = None,
+    ) -> list[LintIssue]:
+        """Return only vault-lint issues belonging to sources visible to `caller`."""
+        visible_sources = {s.name for s in self.cfg.sources if visible(s.acl, caller.groups)}
+        return [
+            issue
+            for issue in self.index.list_lint_issues(source=source, subject=subject, check=check)
+            if issue.source in visible_sources
+        ]
+
+    def reindex(self) -> dict[str, int]:
+        """Reset the vector collection and re-embed all stored chunks and units."""
+        with self.lock():
+            self.vectors.reset()
+            chunks = self.index.all_chunks()
+            if chunks:
+                vecs = self.embedder.embed([c.text for c in chunks])
+                points = [
+                    VectorPoint(id=ch.id, layer="chunk", vector=vec, payload=chunk_payload(ch))
+                    for ch, vec in zip(chunks, vecs, strict=True)
+                ]
+                for ch, vec in zip(chunks, vecs, strict=True):
+                    self.index.update_chunk_embedding(ch.id, vec)
+                if self.cfg.vector_store.backend != "sqlite":
+                    self.vectors.upsert(points)
+
+            units = self.index.list_units()
+            if units:
+                uvecs = self.embedder.embed([u.embed_text() for u in units])
+                upoints = [
+                    VectorPoint(id=u.id, layer="unit", vector=vec, payload=unit_payload(u))
+                    for u, vec in zip(units, uvecs, strict=True)
+                ]
+                for u, vec in zip(units, uvecs, strict=True):
+                    self.index.update_unit_embedding(u.id, vec)
+                if self.cfg.vector_store.backend != "sqlite":
+                    self.vectors.upsert(upoints)
+            return {"chunks": len(chunks), "units": len(units)}
+
+    def doctor(self) -> dict[str, Any]:
+        """Admin/operator health report for config, sources, data dir, and index."""
+        sources_report = []
+        for src in self.cfg.sources:
+            resolved = self.cfg.resolve_path(src.path) if src.path else None
+            sources_report.append(
+                {
+                    "name": src.name,
+                    "type": src.type,
+                    "path": str(resolved) if resolved else "",
+                    "exists": bool(resolved and resolved.exists()),
+                    "acl": src.acl,
+                }
+            )
+        return {
+            "name": self.cfg.name,
+            "data_dir": str(self.data_dir),
+            "embedding_provider": self.cfg.embedding.provider,
+            "vector_backend": self.cfg.vector_store.backend,
+            "auth_mode": self.cfg.auth.mode,
+            "sources": sources_report,
+            "index": self.index.stats(),
+        }
+
+
+def find_config(config_path: Path | None = None, *, root: Path | None = None) -> Path:
+    if config_path is not None:
+        return config_path.resolve()
+    env = os.environ.get("ALEXANDRIA_CONFIG", "").strip()
+    if env:
+        return Path(os.path.expanduser(env)).resolve()
+    base = (root or Path.cwd()).resolve()
+    for name in ("alexandria.yaml", "alexandria.yml"):
+        candidate = base / name
+        if candidate.exists():
+            return candidate
+    return base / "alexandria.yaml"
+
+
+def open_app(config_path: Path | None = None, *, root: Path | None = None) -> App:
+    cfg = load_config(find_config(config_path, root=root))
+    return App(cfg)
