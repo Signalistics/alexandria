@@ -252,3 +252,78 @@ def test_unit_edit_history_dismiss_graph_and_factory_endpoints(tmp_path: Path) -
         assert client.get("/api/factory", headers=h_adm).json()["regression_open"] is None
     finally:
         app.close()
+
+
+def test_per_user_personal_buckets_and_file_upload_drops(tmp_path: Path) -> None:
+    import base64
+
+    app, _reader_key, _rev_key, _adm_key = _setup_app(tmp_path, auth_mode="proxy")
+    try:
+        client = TestClient(create_app(app))
+        h_alice = {"Remote-User": "alice", "Remote-Groups": "users"}
+        h_bob = {"Remote-User": "bob", "Remote-Groups": "users"}
+
+        # Personal group assigned automatically on /api/auth/me.
+        assert client.get("/api/auth/me", headers=h_alice).json()["personal_group"] == "user:alice"
+        assert client.get("/api/auth/me", headers=h_bob).json()["personal_group"] == "user:bob"
+
+        # Default drop (no explicit acl) lands in alice's private bucket, invisible to bob!
+        priv_drop = client.post(
+            "/api/drops",
+            json={"title": "Alice Private Recipe", "text": "Secret saffron-7712 ingredient.", "subject": "notes"},
+            headers=h_alice,
+        )
+        assert priv_drop.status_code == 200
+        assert priv_drop.json()["acl"] == ["user:alice"]
+
+        assert len(client.get("/api/search", params={"q": "saffron 7712"}, headers=h_alice).json()) == 1
+        assert client.get("/api/search", params={"q": "saffron 7712"}, headers=h_bob).json() == []
+
+        # Alice cannot drop into Bob's personal bucket (403).
+        assert (
+            client.post(
+                "/api/drops",
+                json={"text": "Sneak", "acl": ["user:bob"]},
+                headers=h_alice,
+            ).status_code
+            == 403
+        )
+
+        # Shared drop (acl=["everyone"]) IS visible to Bob.
+        pub_drop = client.post(
+            "/api/drops",
+            json={"title": "Shared Note", "text": "Shared paprika-8821 note.", "acl": ["everyone"]},
+            headers=h_alice,
+        )
+        assert pub_drop.status_code == 200 and pub_drop.json()["acl"] == ["everyone"]
+        assert len(client.get("/api/search", params={"q": "paprika 8821"}, headers=h_bob).json()) == 1
+
+        # File upload drop (.md) lands in Alice's personal bucket; secret & unsupported files rejected.
+        md_b64 = base64.b64encode(b"# Uploaded Guide\n\nPrivate cardamom-5519 checklist.\n").decode("ascii")
+        up = client.post(
+            "/api/drops/upload",
+            json={"filename": "guide.md", "content_b64": md_b64, "subject": "notes"},
+            headers=h_alice,
+        )
+        assert up.status_code == 200 and up.json()["acl"] == ["user:alice"]
+        assert len(client.get("/api/search", params={"q": "cardamom 5519"}, headers=h_alice).json()) == 1
+        assert client.get("/api/search", params={"q": "cardamom 5519"}, headers=h_bob).json() == []
+
+        assert (
+            client.post(
+                "/api/drops/upload",
+                json={"filename": ".env", "content_b64": md_b64},
+                headers=h_alice,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/drops/upload",
+                json={"filename": "payload.exe", "content_b64": md_b64},
+                headers=h_alice,
+            ).status_code
+            == 400
+        )
+    finally:
+        app.close()

@@ -1215,8 +1215,9 @@ class Index:
         if not row:
             return None
         role = Role(row["role"])
-        groups = normalize_caller_groups(json.loads(row["groups"]), role)
-        return Caller(name=str(row["name"]), groups=groups, role=role)
+        name = str(row["name"])
+        groups = normalize_caller_groups(json.loads(row["groups"]), role, name=name)
+        return Caller(name=name, groups=groups, role=role)
 
     def list_api_keys(self) -> list[dict[str, Any]]:
         with self._lock:

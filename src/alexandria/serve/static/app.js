@@ -118,10 +118,18 @@
     }
   }
 
+  function isPersonalAcl(acl) {
+    return Array.isArray(acl) && acl.length > 0 && !acl.includes("everyone") && acl.some((g) => String(g).startsWith("user:"));
+  }
+
   function onSignedIn() {
     $("auth-gate").classList.add("hidden");
     const c = state.caller;
     $("caller-pill").textContent = `${c.name} (${c.role})`;
+    const privOpt = $("drop-input-visibility")?.querySelector('option[value="private"]');
+    if (privOpt && c.personal_group) {
+      privOpt.textContent = `My private bucket (${c.personal_group})`;
+    }
     $("logout-btn").classList.toggle("hidden", state.authMode !== "api_keys");
     document.querySelectorAll(".reviewer-only").forEach((el) => {
       el.classList.toggle("hidden", !isReviewer());
@@ -236,6 +244,7 @@
         if (h.stale) badges.push(badgeHtml("stale", "badge-danger"));
         if (h.superseded_by) badges.push(badgeHtml("superseded", "badge-danger"));
         if (h.trust === "external") badges.push(badgeHtml("external"));
+        if (isPersonalAcl(h.acl)) badges.push(badgeHtml("private", "badge-accent"));
 
         const openKind = h.layer === "unit" ? "unit" : "doc";
         const openId = h.layer === "unit" ? h.id : h.doc_id || h.id;
@@ -509,6 +518,7 @@
       .map((d) => {
         const badges = [badgeHtml(d.bucket, "badge-teal"), badgeHtml(d.subject)];
         if (d.status === "superseded" || d.superseded_by) badges.push(badgeHtml("superseded", "badge-danger"));
+        if (isPersonalAcl(d.acl)) badges.push(badgeHtml("private", "badge-accent"));
         return `
           <div class="item-tile open-item-btn" data-kind="doc" data-id="${esc(d.id)}">
             <div class="badge-row">${badges.join("")}</div>
@@ -917,22 +927,59 @@
     $("cancel-drop-btn").addEventListener("click", closeDrop);
     $("drop-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      $("drop-feedback").textContent = "";
+      const vis = $("drop-input-visibility").value;
+      const pg = state.caller && state.caller.personal_group;
+      const acl = vis === "shared" ? ["everyone"] : (pg ? [pg] : ["everyone"]);
+      const fileInput = $("drop-input-file");
+      const file = fileInput && fileInput.files && fileInput.files[0];
+      const textVal = $("drop-input-text").value;
       try {
-        const res = await apiFetch("/api/drops", {
-          method: "POST",
-          body: JSON.stringify({
-            title: $("drop-input-title").value.trim() || null,
-            subject: $("drop-input-subject").value.trim() || "general",
-            source_url: $("drop-input-url").value.trim() || null,
-            text: $("drop-input-text").value,
-          }),
-        });
+        let res;
+        if (file) {
+          $("drop-feedback").textContent = `Uploading ${file.name}…`;
+          const buf = await file.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = "";
+          for (let i = 0; i < bytes.length; i += 0x8000) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+          }
+          res = await apiFetch("/api/drops/upload", {
+            method: "POST",
+            body: JSON.stringify({
+              filename: file.name,
+              content_b64: btoa(binary),
+              title: $("drop-input-title").value.trim() || null,
+              subject: $("drop-input-subject").value.trim() || "general",
+              source_url: $("drop-input-url").value.trim() || null,
+              acl,
+            }),
+          });
+        } else {
+          if (!textVal.trim()) {
+            $("drop-feedback").textContent = "Choose a file or paste text.";
+            return;
+          }
+          res = await apiFetch("/api/drops", {
+            method: "POST",
+            body: JSON.stringify({
+              title: $("drop-input-title").value.trim() || null,
+              subject: $("drop-input-subject").value.trim() || "general",
+              source_url: $("drop-input-url").value.trim() || null,
+              text: textVal,
+              acl,
+            }),
+          });
+        }
+        if (fileInput) fileInput.value = "";
         $("drop-input-title").value = "";
         $("drop-input-url").value = "";
         $("drop-input-text").value = "";
         closeDrop();
-        showToast(`Drop saved (${res.status}): ${res.doc_id}`);
+        const scopeLbl = vis === "shared" ? "shared library" : (pg || "private bucket");
+        showToast(`Saved to ${scopeLbl} (${res.status}): ${res.doc_id}`);
         loadSubjects();
+        if (state.activeTab === "documents") loadDocuments();
       } catch (err) {
         $("drop-feedback").textContent = err.message;
       }

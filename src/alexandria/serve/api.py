@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import collections
+import tempfile
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from http.cookies import CookieError, SimpleCookie
@@ -17,6 +19,7 @@ from pydantic import BaseModel, Field
 from ..auto import Scheduler
 from ..errors import AlexandriaError, AuthError, ForbiddenError
 from ..ingest.drops import save_drop
+from ..ingest.library import read_document_text
 from ..ingest.wake import run_wake
 from ..model import (
     EVERYONE,
@@ -31,7 +34,8 @@ from ..model import (
 )
 from ..people import build_digest, find_experts
 from ..security.acl import combine, normalize, visible
-from ..security.auth import SESSION_COOKIE
+from ..security.auth import SESSION_COOKIE, personal_group
+from ..security.scrub import is_secret_file
 from ..sleep.cycle import run_sleep
 from ..sleep.review import (
     REGRESSION_KEY,
@@ -76,6 +80,19 @@ class DropBody(BaseModel):
     source_url: str | None = None
     subject: str = "general"
     acl: list[str] | None = None
+
+
+class UploadDropBody(BaseModel):
+    filename: str = Field(min_length=1)
+    content_b64: str = Field(min_length=1)
+    title: str | None = None
+    source_url: str | None = None
+    subject: str = "general"
+    acl: list[str] | None = None
+
+
+_UPLOAD_EXTS = {".md", ".markdown", ".txt", ".rst", ".pdf", ".docx", ".html", ".htm"}
+_MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 
 
 class ApproveBody(BaseModel):
@@ -293,7 +310,12 @@ def create_app(app: App) -> FastAPI:
             samesite="lax",
             secure=is_https,
         )
-        return {"name": caller.name, "groups": caller.groups, "role": caller.role.value}
+        return {
+            "name": caller.name,
+            "groups": caller.groups,
+            "role": caller.role.value,
+            "personal_group": personal_group(caller.name),
+        }
 
     @api.post("/api/auth/logout")
     def logout(request: Request, response: Response) -> dict[str, bool]:
@@ -304,7 +326,12 @@ def create_app(app: App) -> FastAPI:
 
     @api.get("/api/auth/me")
     def me(caller: Caller = Depends(resolve_request_caller)) -> dict[str, Any]:
-        return {"name": caller.name, "groups": caller.groups, "role": caller.role.value}
+        return {
+            "name": caller.name,
+            "groups": caller.groups,
+            "role": caller.role.value,
+            "personal_group": personal_group(caller.name),
+        }
 
     # -- status, subjects, search, ask --------------------------------------------------------
 
@@ -378,6 +405,7 @@ def create_app(app: App) -> FastAPI:
                 "dirty": h.dirty,
                 "dirty_reason": h.dirty_reason,
                 "trust": h.trust.value,
+                "acl": h.chunk.acl if h.chunk is not None else (h.unit.acl if h.unit is not None else [EVERYONE]),
                 "score": round(h.score, 4),
                 "similarity": round(h.similarity, 4),
                 "text": h.text,
@@ -476,6 +504,7 @@ def create_app(app: App) -> FastAPI:
                 "bucket": d.bucket,
                 "status": d.doc_status,
                 "superseded_by": d.superseded_by,
+                "acl": d.acl,
                 "effective_date": d.effective_date.isoformat() if d.effective_date else None,
             }
             for d in docs
@@ -628,15 +657,22 @@ def create_app(app: App) -> FastAPI:
                 return False
         return True
 
+    def _resolve_drop_acl(requested: list[str] | None, caller: Caller) -> list[str]:
+        if requested:
+            acl = normalize(requested)
+        else:
+            pg = personal_group(caller.name)
+            acl = [pg] if pg else [EVERYONE]
+        if not caller.is_admin:
+            held = set(caller.groups) | {EVERYONE}
+            if acl != [EVERYONE] and not set(acl).issubset(held):
+                raise HTTPException(status_code=403, detail="cannot drop into an ACL group you do not belong to")
+        return acl
+
     @api.post("/api/drops")
     def drop_endpoint(body: DropBody, caller: Caller = Depends(resolve_request_caller)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:drop")
-        requested_acl = normalize(body.acl or [EVERYONE])
-        # Caller may only drop into audiences they belong to (unless admin).
-        if not caller.is_admin:
-            held = set(caller.groups) | {EVERYONE}
-            if requested_acl != [EVERYONE] and not set(requested_acl).issubset(held):
-                raise HTTPException(status_code=403, detail="cannot drop into an ACL group you do not belong to")
+        requested_acl = _resolve_drop_acl(body.acl, caller)
         res = save_drop(
             app,
             text=body.text,
@@ -646,7 +682,50 @@ def create_app(app: App) -> FastAPI:
             acl=requested_acl,
             reporter=caller.name,
         )
-        return res.__dict__
+        return {**res.__dict__, "acl": requested_acl}
+
+    @api.post("/api/drops/upload")
+    def upload_drop_endpoint(body: UploadDropBody, caller: Caller = Depends(resolve_request_caller)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:drop_upload")
+        safe_name = Path(body.filename).name
+        if not safe_name or is_secret_file(safe_name):
+            raise HTTPException(status_code=400, detail="filename is not allowed")
+        suffix = Path(safe_name).suffix.lower()
+        if suffix not in _UPLOAD_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unsupported file type {suffix!r}; allowed: {', '.join(sorted(_UPLOAD_EXTS))}",
+            )
+        try:
+            raw_bytes = base64.b64decode(body.content_b64, validate=True)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"invalid base64 payload: {e}") from e
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="uploaded file is empty")
+        if len(raw_bytes) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="uploaded file exceeds 15 MiB limit")
+
+        requested_acl = _resolve_drop_acl(body.acl, caller)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_file = Path(tmpdir) / safe_name
+            tmp_file.write_bytes(raw_bytes)
+            try:
+                extracted_title, _fm, text, _dt = read_document_text(tmp_file)
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"could not extract text from {safe_name}: {e}") from e
+        if not text.strip():
+            raise HTTPException(status_code=400, detail="no extractable text found in file")
+
+        res = save_drop(
+            app,
+            text=text,
+            title=body.title or extracted_title or Path(safe_name).stem,
+            source_url=body.source_url,
+            subject=body.subject,
+            acl=requested_acl,
+            reporter=caller.name,
+        )
+        return {**res.__dict__, "acl": requested_acl}
 
     @api.get("/api/inbox")
     def inbox_endpoint(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:

@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import os
+import re
 import secrets
 from collections.abc import Callable, Mapping
 
@@ -14,6 +15,7 @@ from ..errors import AuthError
 from ..model import ADMIN, EVERYONE, Caller, Role
 
 SESSION_COOKIE = "alexandria_session"
+_USER_SLUG = re.compile(r"[^a-z0-9._-]+")
 
 
 def generate_key() -> str:
@@ -24,10 +26,22 @@ def hash_key(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def normalize_caller_groups(groups: list[str], role: Role) -> list[str]:
-    """Strip wildcard admin group from untrusted inputs and grant it iff `role == Role.ADMIN`."""
+def personal_group(name: str | None) -> str | None:
+    """Return the per-user private ACL group (`user:<slug>`) for a named caller."""
+    if not name:
+        return None
+    slug = _USER_SLUG.sub("-", name.strip().lower()).strip("-")
+    if not slug or slug == "anonymous":
+        return None
+    return f"user:{slug}"
+
+
+def normalize_caller_groups(groups: list[str], role: Role, *, name: str | None = None) -> list[str]:
+    """Strip wildcard admin group from untrusted inputs, add caller's personal group, and grant `*` iff ADMIN."""
     cleaned = [g.strip() for g in groups if g and g.strip() and g.strip() != ADMIN]
-    out = list(dict.fromkeys([EVERYONE, *cleaned]))
+    pg = personal_group(name)
+    extras = [pg] if pg else []
+    out = list(dict.fromkeys([EVERYONE, *cleaned, *extras]))
     if role == Role.ADMIN:
         out.append(ADMIN)
     return out
@@ -97,7 +111,7 @@ class AuthResolver:
         for entry in self.cfg.api_keys:
             expected = os.environ.get(entry.key_env, "").strip()
             if expected and hmac.compare_digest(token, expected):
-                groups = normalize_caller_groups(entry.groups, entry.role)
+                groups = normalize_caller_groups(entry.groups, entry.role, name=entry.name)
                 return Caller(name=entry.name, groups=groups, role=entry.role)
         return None
 
@@ -120,7 +134,7 @@ class AuthResolver:
         if self.cfg.mode == "none":
             if not _is_loopback(client_ip):
                 raise AuthError("auth.mode=none only allows loopback clients")
-            return Caller(name="local", groups=[EVERYONE, ADMIN], role=Role.ADMIN)
+            return Caller(name="local", groups=normalize_caller_groups([], Role.ADMIN, name="local"), role=Role.ADMIN)
 
         # Bearer API keys work in both `api_keys` and `proxy` modes (for headless agents / MCP).
         token = _extract_bearer(headers) or cookie_token
@@ -146,7 +160,7 @@ class AuthResolver:
                 role = Role.ADMIN
             elif any(g in pcfg.reviewer_groups for g in parsed_groups):
                 role = Role.REVIEWER
-            groups = normalize_caller_groups(parsed_groups, role)
+            groups = normalize_caller_groups(parsed_groups, role, name=user)
             return Caller(name=user, groups=groups, role=role)
 
         raise AuthError("authentication required")

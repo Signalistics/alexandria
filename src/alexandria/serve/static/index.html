@@ -35,7 +35,7 @@
       </nav>
     </div>
     <div class="topbar-right">
-      <button id="open-drop-btn" class="btn btn-subtle btn-sm">+ Drop Note</button>
+      <button id="open-drop-btn" class="btn btn-subtle btn-sm">+ Drop Note / File</button>
       <span id="caller-pill" class="caller-pill muted"></span>
       <button id="logout-btn" class="btn btn-ghost btn-sm hidden">Sign out</button>
     </div>
@@ -231,25 +231,34 @@
     </aside>
   </div>
 
-  <!-- QUICK DROP MODAL -->
+  <!-- QUICK DROP / FILE UPLOAD MODAL -->
   <div id="drop-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drop-title">
     <div class="modal-card">
       <div class="card-header">
-        <h2 id="drop-title">Drop Note into Alexandria</h2>
+        <h2 id="drop-title">Add Note or File to Alexandria</h2>
         <button id="close-drop-btn" class="btn btn-ghost">✕</button>
       </div>
-      <p class="muted small">Captured externally (`trust: external`, queued for review on sleep). Never modifies your vault.</p>
+      <p class="muted small">Defaults to your private personal bucket so it stays separate from the shared library unless you choose Shared. Never modifies your vault.</p>
       <form id="drop-form">
-        <label class="field-label">Title <input id="drop-input-title" type="text" placeholder="Short title" /></label>
+        <label class="field-label">Visibility / Bucket
+          <select id="drop-input-visibility">
+            <option value="private">My private bucket (only me)</option>
+            <option value="shared">Shared library (everyone)</option>
+          </select>
+        </label>
+        <label class="field-label">Upload file (optional: .md, .txt, .pdf, .docx, .html, .rst)
+          <input id="drop-input-file" type="file" accept=".md,.markdown,.txt,.rst,.pdf,.docx,.html,.htm" />
+        </label>
+        <label class="field-label">Title <input id="drop-input-title" type="text" placeholder="Short title (optional for files)" /></label>
         <div class="two-col">
           <label class="field-label">Subject <input id="drop-input-subject" type="text" value="general" /></label>
           <label class="field-label">Source URL (optional) <input id="drop-input-url" type="url" placeholder="https://..." /></label>
         </div>
-        <label class="field-label">Content <textarea id="drop-input-text" rows="6" placeholder="Paste article excerpt, notes, or decision…" required></textarea></label>
+        <label class="field-label">Or paste text <textarea id="drop-input-text" rows="5" placeholder="Paste article excerpt, notes, or decision…"></textarea></label>
         <div id="drop-feedback" class="muted small"></div>
         <div class="modal-actions">
           <button type="button" id="cancel-drop-btn" class="btn btn-ghost">Cancel</button>
-          <button type="submit" class="btn btn-primary">Save Drop</button>
+          <button type="submit" class="btn btn-primary">Save</button>
         </div>
       </form>
     </div>
