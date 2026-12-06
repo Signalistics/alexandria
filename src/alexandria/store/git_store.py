@@ -58,7 +58,7 @@ class GitStore:
     def write(self, unit: KnowledgeUnit) -> Path:
         path = self.path_for(unit)
         path.parent.mkdir(parents=True, exist_ok=True)
-        meta = unit.model_dump(mode="json", exclude={"body", "dirty"})
+        meta = unit.model_dump(mode="json", exclude={"body", "dirty", "dirty_reason"})
         front = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True, width=100)
         path.write_text(f"---\n{front}---\n\n{unit.body.strip()}\n", encoding="utf-8")
         return path

@@ -43,6 +43,7 @@ def needs_review(app: App, change: Change, regression_open: bool) -> bool:
         or change.distill_mode != DistillMode.AUTO
         or change.signal_id is not None
         or change.quarantine
+        or change.shared_ancestry
         or change.depends_on is not None
         or regression_open
         or change.confidence < cfg.min_confidence
@@ -63,11 +64,11 @@ def _check_versions(app: App, change: Change) -> None:
             raise StaleChange(f"{change.id}: target {uid} is {cur.status.value}")
 
 
-def _dirty_citing_briefs(app: App, unit_ids: list[str]) -> None:
-    for uid in unit_ids:
-        dirty = app.index.mark_units_dirty_for_doc(f"unit:{uid}", new_hash=None)
-        if dirty:
-            app.vectors.set_units_dirty(dirty, dirty=True)
+def _cascade_dirty_dependents(app: App, unit_ids: list[str], *, reason: str | None = None) -> None:
+    """Transitively mark dependent Layer 2 units and citing briefs dirty and sync VectorStore."""
+    dirty = app.index.mark_units_dirty_cascade(unit_ids, reason=reason, include_seeds=False)
+    if dirty:
+        app.vectors.set_units_dirty(dirty, dirty=True)
 
 
 def _mark_descendants_stale(app: App, root_change_id: str, reason: str) -> None:
@@ -122,6 +123,7 @@ def apply_change(app: App, change: Change) -> list[Path]:
                     "status": UnitStatus.SUPERSEDED,
                     "superseded_by": new_u.id,
                     "dirty": False,
+                    "dirty_reason": None,
                     "version": old.version + 1,
                     "updated_at": now,
                 }
@@ -130,7 +132,7 @@ def apply_change(app: App, change: Change) -> list[Path]:
             affected_units.append(tid)
             app.index.deactivate_probes(tid)
     if affected_units:
-        _dirty_citing_briefs(app, affected_units)
+        _cascade_dirty_dependents(app, affected_units)
     change.status = ChangeStatus.APPLIED
     change.decided_at = now
     app.index.save_change(change)
@@ -225,6 +227,7 @@ def verify_unit(app: App, unit_id: str, by: str) -> KnowledgeUnit:
                 "last_verified": now,
                 "verified_by": by,
                 "dirty": False,
+                "dirty_reason": None,
                 "version": u.version + 1,
                 "updated_at": now,
             }
@@ -244,13 +247,14 @@ def retire_unit(app: App, unit_id: str, by: str, *, note: str | None = None) -> 
             update={
                 "status": UnitStatus.ARCHIVED,
                 "dirty": False,
+                "dirty_reason": None,
                 "version": u.version + 1,
                 "updated_at": now,
             }
         )
         path = app.save_unit(retired)
         app.index.deactivate_probes(u.id)
-        _dirty_citing_briefs(app, [u.id])
+        _cascade_dirty_dependents(app, [u.id], reason=f"premise {u.id} archived")
         app.git_store.commit(
             f"Retire {u.id}: {u.title}\n\nRetired by {by}." + (f"\n\n{note}" if note else ""),
             [path],

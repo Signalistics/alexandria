@@ -103,6 +103,11 @@ CREATE INDEX IF NOT EXISTS chunks_subject ON chunks(subject);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
   doc_title, section, text, tokenize='porter unicode61'
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_vocab USING fts5vocab(chunks_fts, row);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_raw USING fts5(
+  doc_title, section, text, content=chunks, content_rowid=rowid, tokenize='unicode61'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts_raw_vocab USING fts5vocab(chunks_fts_raw, row);
 
 CREATE TABLE IF NOT EXISTS doc_links(
   source_doc_id TEXT NOT NULL,
@@ -143,6 +148,11 @@ CREATE INDEX IF NOT EXISTS units_subject ON units(subject);
 CREATE VIRTUAL TABLE IF NOT EXISTS units_fts USING fts5(
   title, body, subject, topics, tokenize='porter unicode61'
 );
+CREATE VIRTUAL TABLE IF NOT EXISTS units_fts_vocab USING fts5vocab(units_fts, row);
+CREATE VIRTUAL TABLE IF NOT EXISTS units_fts_raw USING fts5(
+  title, body, subject, topics, tokenize='unicode61'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS units_fts_raw_vocab USING fts5vocab(units_fts_raw, row);
 
 CREATE TABLE IF NOT EXISTS unit_citations(
   unit_id TEXT NOT NULL,
@@ -152,6 +162,13 @@ CREATE TABLE IF NOT EXISTS unit_citations(
 );
 CREATE INDEX IF NOT EXISTS unit_citations_doc ON unit_citations(doc_id);
 CREATE INDEX IF NOT EXISTS unit_citations_unit ON unit_citations(unit_id);
+
+CREATE TABLE IF NOT EXISTS unit_dependencies(
+  unit_id TEXT NOT NULL,
+  depends_on_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS unit_deps_unit ON unit_dependencies(unit_id);
+CREATE INDEX IF NOT EXISTS unit_deps_target ON unit_dependencies(depends_on_id);
 
 CREATE TABLE IF NOT EXISTS signals(
   id TEXT PRIMARY KEY,
@@ -384,10 +401,19 @@ class Index:
     def mark_document_deleted(self, doc_id: str) -> list[str]:
         """Mark a document deleted, remove its chunks/FTS rows, and return deleted chunk IDs."""
         with self.tx() as conn:
-            rows = conn.execute("SELECT rowid, id FROM chunks WHERE doc_id=?", (doc_id,)).fetchall()
+            rows = conn.execute(
+                "SELECT rowid, id, connector, doc_title, section, text FROM chunks WHERE doc_id=?",
+                (doc_id,),
+            ).fetchall()
             chunk_ids = [str(r["id"]) for r in rows]
             for r in rows:
                 conn.execute("DELETE FROM chunks_fts WHERE rowid=?", (r["rowid"],))
+                if str(r["connector"]) != "traces":
+                    conn.execute(
+                        "INSERT INTO chunks_fts_raw(chunks_fts_raw, rowid, doc_title, section, text) "
+                        "VALUES('delete',?,?,?,?)",
+                        (r["rowid"], r["doc_title"], r["section"] or "", r["text"]),
+                    )
             conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
             conn.execute("DELETE FROM doc_links WHERE source_doc_id=?", (doc_id,))
             conn.execute("UPDATE documents SET deleted=1 WHERE id=?", (doc_id,))
@@ -401,10 +427,19 @@ class Index:
     ) -> list[str]:
         """Replace all chunks for `doc_id` atomically and return previously stored chunk IDs."""
         with self.tx() as conn:
-            old_rows = conn.execute("SELECT rowid, id FROM chunks WHERE doc_id=?", (doc_id,)).fetchall()
+            old_rows = conn.execute(
+                "SELECT rowid, id, connector, doc_title, section, text FROM chunks WHERE doc_id=?",
+                (doc_id,),
+            ).fetchall()
             old_ids = [str(r["id"]) for r in old_rows]
             for r in old_rows:
                 conn.execute("DELETE FROM chunks_fts WHERE rowid=?", (r["rowid"],))
+                if str(r["connector"]) != "traces":
+                    conn.execute(
+                        "INSERT INTO chunks_fts_raw(chunks_fts_raw, rowid, doc_title, section, text) "
+                        "VALUES('delete',?,?,?,?)",
+                        (r["rowid"], r["doc_title"], r["section"] or "", r["text"]),
+                    )
             conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
             for ch, vec in zip(chunks, embeddings, strict=True):
                 cur = conn.execute(
@@ -443,10 +478,15 @@ class Index:
                     ),
                 )
                 rowid = cur.lastrowid
-                conn.execute(
-                    "INSERT INTO chunks_fts(rowid, doc_title, section, text) VALUES(?,?,?,?)",
-                    (rowid, ch.doc_title, ch.section or "", ch.text),
-                )
+                if ch.connector != "traces":
+                    conn.execute(
+                        "INSERT INTO chunks_fts(rowid, doc_title, section, text) VALUES(?,?,?,?)",
+                        (rowid, ch.doc_title, ch.section or "", ch.text),
+                    )
+                    conn.execute(
+                        "INSERT INTO chunks_fts_raw(rowid, doc_title, section, text) VALUES(?,?,?,?)",
+                        (rowid, ch.doc_title, ch.section or "", ch.text),
+                    )
             return old_ids
 
     def update_chunk_embedding(self, chunk_id: str, vec: Vector) -> None:
@@ -460,6 +500,20 @@ class Index:
         with self._lock:
             row = self._conn.execute(sql, (doc_id,)).fetchone()
             return self._row_to_doc(row) if row else None
+
+    def get_document_by_uri(self, uri: str, *, include_traces: bool = False) -> RawDocument | None:
+        sql = "SELECT * FROM documents WHERE uri=? AND deleted=0"
+        if not include_traces:
+            sql += " AND connector != 'traces'"
+        sql += " LIMIT 1"
+        with self._lock:
+            row = self._conn.execute(sql, (uri,)).fetchone()
+            return self._row_to_doc(row) if row else None
+
+    def chunks_for_document(self, doc_id: str) -> list[Chunk]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM chunks WHERE doc_id=? ORDER BY ord", (doc_id,)).fetchall()
+            return [self._row_to_chunk(r) for r in rows]
 
     def list_documents(
         self,
@@ -598,6 +652,44 @@ class Index:
                 out.append((self._row_to_chunk(r), v))
         return out
 
+    def chunk_vector_candidates(
+        self,
+        groups: Sequence[str],
+        *,
+        subject: str | None = None,
+        topic: str | None = None,
+        bucket: str | None = None,
+        include_history: bool = False,
+    ) -> list[tuple[str, Vector]]:
+        """Fast metadata-only vector scan skipping full chunk text deserialization."""
+        sql = "SELECT id, acl, embedding FROM chunks WHERE embedding IS NOT NULL AND connector != 'traces'"
+        params: list[Any] = []
+        if not include_history:
+            sql += (
+                " AND (superseded_by IS NULL OR superseded_by = '')"
+                " AND (doc_status IS NULL OR doc_status NOT IN ('superseded', 'archived'))"
+            )
+        if subject:
+            sql += " AND subject=?"
+            params.append(subject)
+        if topic:
+            sql += " AND topic=?"
+            params.append(topic)
+        if bucket:
+            sql += " AND bucket=?"
+            params.append(bucket)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        out: list[tuple[str, Vector]] = []
+        for r in rows:
+            acl = json.loads(r["acl"])
+            if not visible(acl, groups):
+                continue
+            v = _blob_to_vec(r["embedding"])
+            if v is not None:
+                out.append((str(r["id"]), v))
+        return out
+
     # -- links & lint -------------------------------------------------------------------------
 
     def replace_source_links(self, source: str, links: Sequence[DocLink]) -> None:
@@ -686,6 +778,7 @@ class Index:
             old = conn.execute("SELECT rowid FROM units WHERE id=?", (unit.id,)).fetchone()
             if old is not None:
                 conn.execute("DELETE FROM units_fts WHERE rowid=?", (old["rowid"],))
+                conn.execute("DELETE FROM units_fts_raw WHERE rowid=?", (old["rowid"],))
                 conn.execute("DELETE FROM units WHERE id=?", (unit.id,))
             cur = conn.execute(
                 """
@@ -708,15 +801,27 @@ class Index:
                     _vec_to_blob(embedding),
                 ),
             )
-            conn.execute(
-                "INSERT INTO units_fts(rowid, title, body, subject, topics) VALUES (?,?,?,?,?)",
-                (cur.lastrowid, unit.title, unit.body, unit.subject, " ".join(unit.topics)),
-            )
+            if unit.status.value != "draft":
+                conn.execute(
+                    "INSERT INTO units_fts(rowid, title, body, subject, topics) VALUES (?,?,?,?,?)",
+                    (cur.lastrowid, unit.title, unit.body, unit.subject, " ".join(unit.topics)),
+                )
+                conn.execute(
+                    "INSERT INTO units_fts_raw(rowid, title, body, subject, topics) VALUES (?,?,?,?,?)",
+                    (cur.lastrowid, unit.title, unit.body, unit.subject, " ".join(unit.topics)),
+                )
             conn.execute("DELETE FROM unit_citations WHERE unit_id=?", (unit.id,))
             conn.executemany(
                 "INSERT INTO unit_citations(unit_id, doc_id, doc_hash, chunk_id) VALUES (?,?,?,?)",
                 [(unit.id, s.doc_id, s.doc_hash, s.chunk_id) for s in unit.sources],
             )
+            conn.execute("DELETE FROM unit_dependencies WHERE unit_id=?", (unit.id,))
+            deps = [dep for dep in dict.fromkeys(unit.depends_on) if dep and dep != unit.id]
+            if deps:
+                conn.executemany(
+                    "INSERT INTO unit_dependencies(unit_id, depends_on_id) VALUES (?,?)",
+                    [(unit.id, dep) for dep in deps],
+                )
 
     def update_unit_embedding(self, unit_id: str, vec: Vector) -> None:
         with self.tx() as conn:
@@ -727,8 +832,10 @@ class Index:
             row = conn.execute("SELECT rowid FROM units WHERE id=?", (unit_id,)).fetchone()
             if row is not None:
                 conn.execute("DELETE FROM units_fts WHERE rowid=?", (row["rowid"],))
+                conn.execute("DELETE FROM units_fts_raw WHERE rowid=?", (row["rowid"],))
                 conn.execute("DELETE FROM units WHERE id=?", (unit_id,))
             conn.execute("DELETE FROM unit_citations WHERE unit_id=?", (unit_id,))
+            conn.execute("DELETE FROM unit_dependencies WHERE unit_id=? OR depends_on_id=?", (unit_id, unit_id))
             conn.execute("UPDATE probes SET active=0 WHERE unit_id=?", (unit_id,))
 
     def get_unit(self, unit_id: str) -> KnowledgeUnit | None:
@@ -794,39 +901,180 @@ class Index:
         ids = [str(r["unit_id"]) for r in rows]
         return list(self.units_by_id(ids).values())
 
-    def mark_units_dirty_for_doc(self, doc_id: str, new_hash: str | None = None) -> list[str]:
-        """Mark all Layer 2 units citing `doc_id` (and any briefs summarizing them) as dirty."""
-        with self.tx() as conn:
-            if new_hash is None:
-                rows = conn.execute("SELECT DISTINCT unit_id FROM unit_citations WHERE doc_id=?", (doc_id,)).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT DISTINCT unit_id FROM unit_citations WHERE doc_id=? AND doc_hash != ?",
-                    (doc_id, new_hash),
-                ).fetchall()
-            affected = {str(r["unit_id"]) for r in rows}
-            if not affected:
-                return []
-            # Also mark any briefs referencing those units via unit_citations (`doc_id == "unit:<id>"`)
-            brief_keys = [f"unit:{uid}" for uid in affected]
-            placeholders = ",".join("?" for _ in brief_keys)
-            brief_rows = conn.execute(
+    def dependent_unit_ids(self, unit_ids: Sequence[str]) -> list[str]:
+        """Direct Layer 2 dependents of `unit_ids` via `unit_dependencies` or brief citations."""
+        if not unit_ids:
+            return []
+        unique = list(dict.fromkeys(unit_ids))
+        placeholders = ",".join("?" for _ in unique)
+        brief_keys = [f"unit:{uid}" for uid in unique]
+        with self._lock:
+            dep_rows = self._conn.execute(
+                f"SELECT DISTINCT unit_id FROM unit_dependencies WHERE depends_on_id IN ({placeholders})",  # noqa: S608
+                unique,
+            ).fetchall()
+            brief_rows = self._conn.execute(
                 f"SELECT DISTINCT unit_id FROM unit_citations WHERE doc_id IN ({placeholders})",  # noqa: S608
                 brief_keys,
             ).fetchall()
-            affected |= {str(r["unit_id"]) for r in brief_rows}
+        return sorted({str(r["unit_id"]) for r in dep_rows} | {str(r["unit_id"]) for r in brief_rows})
 
-            for uid in affected:
-                row = conn.execute("SELECT data FROM units WHERE id=?", (uid,)).fetchone()
-                if not row:
+    def mark_units_dirty_cascade(
+        self,
+        seed_unit_ids: Sequence[str],
+        *,
+        reason: str | None = None,
+        include_seeds: bool = False,
+        max_nodes: int = 10_000,
+    ) -> list[str]:
+        """Cycle-safe BFS marking active dependent Layer 2 units and citing briefs dirty."""
+        if not seed_unit_ids:
+            return []
+        seed_set = set(seed_unit_ids)
+        with self.tx() as conn:
+            visited: set[str] = set(seed_unit_ids)
+            queue: list[str] = list(dict.fromkeys(seed_unit_ids))
+            to_mark: dict[str, str | None] = {uid: reason for uid in seed_unit_ids} if include_seeds else {}
+
+            while queue and len(visited) < max_nodes:
+                cur_id = queue.pop(0)
+                dep_rows = conn.execute(
+                    "SELECT DISTINCT unit_id FROM unit_dependencies WHERE depends_on_id=?",
+                    (cur_id,),
+                ).fetchall()
+                brief_rows = conn.execute(
+                    "SELECT DISTINCT unit_id FROM unit_citations WHERE doc_id=?",
+                    (f"unit:{cur_id}",),
+                ).fetchall()
+                next_ids = [str(r["unit_id"]) for r in dep_rows] + [str(r["unit_id"]) for r in brief_rows]
+                for nid in next_ids:
+                    if nid in visited:
+                        continue
+                    visited.add(nid)
+                    dep_reason = (
+                        reason if (reason and not include_seeds and cur_id in seed_set) else f"premise {cur_id} changed"
+                    )
+                    to_mark[nid] = dep_reason
+                    queue.append(nid)
+                    if len(visited) >= max_nodes:
+                        break
+
+            marked: list[str] = []
+            for uid, u_reason in sorted(to_mark.items()):
+                row = conn.execute("SELECT status, data FROM units WHERE id=?", (uid,)).fetchone()
+                if not row or str(row["status"]) != "active":
                     continue
                 u = KnowledgeUnit.model_validate_json(row["data"])
                 u.dirty = True
+                if u_reason:
+                    u.dirty_reason = u_reason
                 conn.execute(
                     "UPDATE units SET dirty=1, data=? WHERE id=?",
                     (u.model_dump_json(), uid),
                 )
-            return sorted(affected)
+                marked.append(uid)
+            return marked
+
+    def set_unit_dirty_reason(self, unit_id: str, reason: str | None) -> None:
+        """Update only `dirty_reason` in SQLite without rewriting git or re-embedding."""
+        with self.tx() as conn:
+            row = conn.execute("SELECT dirty, data FROM units WHERE id=?", (unit_id,)).fetchone()
+            if not row:
+                return
+            u = KnowledgeUnit.model_validate_json(row["data"])
+            u.dirty = bool(row["dirty"])
+            u.dirty_reason = reason
+            conn.execute("UPDATE units SET data=? WHERE id=?", (u.model_dump_json(), unit_id))
+
+    def missing_dependency_targets(self) -> list[str]:
+        """Return `depends_on_id` values referencing deleted/missing Layer 2 units."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT d.depends_on_id
+                FROM unit_dependencies d
+                LEFT JOIN units u ON u.id = d.depends_on_id
+                WHERE u.id IS NULL
+                """
+            ).fetchall()
+        return [str(r["depends_on_id"]) for r in rows]
+
+    def mark_units_dirty_for_doc(self, doc_id: str, new_hash: str | None = None) -> list[str]:
+        """Mark all Layer 2 units citing `doc_id` and transitively cascade to dependents & briefs."""
+        with self._lock:
+            if new_hash is None:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT unit_id FROM unit_citations WHERE doc_id=?",
+                    (doc_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT unit_id FROM unit_citations WHERE doc_id=? AND doc_hash != ?",
+                    (doc_id, new_hash),
+                ).fetchall()
+        direct = [str(r["unit_id"]) for r in rows]
+        if not direct:
+            return []
+        direct_reason = (
+            f"source {doc_id} changed" if not doc_id.startswith("unit:") else f"premise {doc_id[5:]} changed"
+        )
+        marked_direct = self.mark_units_dirty_cascade(direct, reason=direct_reason, include_seeds=True)
+        return marked_direct
+
+    def fts_prefix_terms(
+        self,
+        layer: str,
+        prefix2: str,
+        *,
+        min_len: int = 4,
+        limit: int = 256,
+    ) -> list[str]:
+        """Return unstemmed FTS5 vocabulary terms starting with `prefix2` (for 1-edit OSA fallback)."""
+        raw_table = "chunks_fts_raw_vocab" if layer == "chunk" else "units_fts_raw_vocab"
+        fallback_table = "chunks_fts_vocab" if layer == "chunk" else "units_fts_vocab"
+        low = prefix2.lower()
+        if len(low) < 2 or not low.isalpha():
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT term FROM {raw_table} WHERE term LIKE ? AND length(term) >= ? ORDER BY doc DESC LIMIT ?",  # noqa: S608
+                (f"{low}%", min_len, limit),
+            ).fetchall()
+            if not rows:
+                # Fallback for pre-Phase-2.5 DBs before a reindex populates `*_fts_raw`.
+                has_raw = self._conn.execute(f"SELECT 1 FROM {raw_table} LIMIT 1").fetchone()  # noqa: S608
+                if has_raw is None:
+                    rows = self._conn.execute(
+                        f"SELECT term FROM {fallback_table} WHERE term LIKE ? AND length(term) >= ? "  # noqa: S608
+                        "ORDER BY doc DESC LIMIT ?",
+                        (f"{low}%", min_len, limit),
+                    ).fetchall()
+        return [str(r["term"]) for r in rows]
+
+    def has_unrestricted_fts_match(self, layer: str, match_expr: str) -> bool:
+        """Return True iff ANY non-trace/non-draft item matches `match_expr` ignoring ACL (no content leaked)."""
+        with self._lock:
+            if layer == "chunk":
+                row = self._conn.execute(
+                    """
+                    SELECT 1 FROM chunks_fts f
+                    JOIN chunks c ON c.rowid = f.rowid
+                    WHERE chunks_fts MATCH ? AND c.connector != 'traces'
+                    LIMIT 1
+                    """,
+                    (match_expr,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT 1 FROM units_fts f
+                    JOIN units u ON u.rowid = f.rowid
+                    WHERE units_fts MATCH ? AND u.status != 'draft'
+                    LIMIT 1
+                    """,
+                    (match_expr,),
+                ).fetchone()
+        return row is not None
 
     def unit_fts_search(
         self,
@@ -858,6 +1106,43 @@ class Index:
                 if len(out) >= limit:
                     break
             return out
+
+    def unit_vector_candidates(
+        self,
+        groups: Sequence[str],
+        *,
+        layer: str = "all",
+        subject: str | None = None,
+        topic: str | None = None,
+        kind: str | None = None,
+        include_history: bool = False,
+    ) -> list[tuple[str, Vector]]:
+        """Fast metadata-only vector scan for Layer 2 units."""
+        sql = "SELECT id, acl, topics, embedding FROM units WHERE embedding IS NOT NULL AND status != 'draft'"
+        params: list[Any] = []
+        if not include_history:
+            sql += " AND status NOT IN ('superseded', 'archived')"
+        if layer == "briefs":
+            sql += " AND kind = 'brief'"
+        if subject:
+            sql += " AND subject=?"
+            params.append(subject)
+        if kind:
+            sql += " AND kind=?"
+            params.append(kind)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        out: list[tuple[str, Vector]] = []
+        for r in rows:
+            acl = json.loads(r["acl"])
+            if not visible(acl, groups):
+                continue
+            if topic and topic not in json.loads(r["topics"]):
+                continue
+            v = _blob_to_vec(r["embedding"])
+            if v is not None:
+                out.append((str(r["id"]), v))
+        return out
 
     def unit_vector_rows(self) -> list[tuple[KnowledgeUnit, Vector]]:
         with self._lock:
@@ -1042,7 +1327,19 @@ class Index:
                 """
                 SELECT * FROM chunks
                 WHERE consolidated=0 AND distill_mode != 'skip'
-                ORDER BY COALESCE(effective_date, ''), rowid ASC
+                ORDER BY
+                  CASE bucket
+                    WHEN 'reference' THEN 0
+                    WHEN 'records' THEN 1
+                    WHEN 'plans' THEN 2
+                    WHEN 'library' THEN 3
+                    WHEN 'other' THEN 4
+                    WHEN 'inbox' THEN 5
+                    ELSE 6
+                  END ASC,
+                  CASE WHEN connector = 'traces' THEN 1 ELSE 0 END ASC,
+                  COALESCE(effective_date, ''),
+                  rowid ASC
                 LIMIT ?
                 """,
                 (limit,),
@@ -1083,6 +1380,7 @@ class Index:
                 return
             u = KnowledgeUnit.model_validate_json(row["data"])
             u.dirty = False
+            u.dirty_reason = None
             conn.execute("UPDATE units SET dirty=0, data=? WHERE id=?", (u.model_dump_json(), unit_id))
 
     def save_change(self, change: Change) -> None:
@@ -1288,7 +1586,9 @@ class Index:
                 "SELECT COUNT(*) FROM chunks WHERE consolidated=0 AND distill_mode != 'skip'"
             ).fetchone()[0]
             units = self._conn.execute("SELECT COUNT(*) FROM units WHERE status='active'").fetchone()[0]
-            dirty_units = self._conn.execute("SELECT COUNT(*) FROM units WHERE dirty=1").fetchone()[0]
+            dirty_units = self._conn.execute("SELECT COUNT(*) FROM units WHERE dirty=1 AND status='active'").fetchone()[
+                0
+            ]
             pending_changes = self._conn.execute("SELECT COUNT(*) FROM changes WHERE status='pending'").fetchone()[0]
             links = self._conn.execute("SELECT COUNT(*) FROM doc_links").fetchone()[0]
             lint = self._conn.execute("SELECT COUNT(*) FROM lint_issues").fetchone()[0]

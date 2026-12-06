@@ -117,6 +117,22 @@ def _title_for(fm: dict[str, Any], body: str, path: Path) -> str:
     return path.stem.replace("-", " ").replace("_", " ").strip()
 
 
+def _normalize_author(val: Any) -> str | None:
+    if val is None:
+        return None
+    items = val if isinstance(val, list) else [val]
+    cleaned: list[str] = []
+    for item in items:
+        if item is None:
+            continue
+        s = str(item).strip()
+        if s.startswith("[[") and s.endswith("]]"):
+            s = s[2:-2].split("|", 1)[-1].strip()
+        if s:
+            cleaned.append(s)
+    return ", ".join(cleaned) if cleaned else None
+
+
 def _ignored(rel: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(Path(rel).name, p) for p in patterns)
 
@@ -222,7 +238,7 @@ def scan_vault(
             supersedes=supersedes,
             review_after=review_after,
             contested=contested,
-            author=str(safe_fm.get("author")).strip() if safe_fm.get("author") else None,
+            author=_normalize_author(safe_fm.get("author")),
             effective_date=effective_date,
             created_at=fm_date or mtime,
             updated_at=mtime,

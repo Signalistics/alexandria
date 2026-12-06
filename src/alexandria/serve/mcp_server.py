@@ -37,8 +37,10 @@ from ..security.auth import normalize_caller_groups
 from ..sleep.anticipate import promoted_ids
 from ..sleep.cycle import run_sleep as run_sleep_cycle
 from ..sleep.review import approve, describe_change, reject, retire_unit, verify_unit
+from ..store.bisect import bisect_retrieval
 from ..store.search import SearchFilters, hybrid_search
 from .answer import ask
+from .context import build_query_context
 
 if TYPE_CHECKING:
     from ..app import App
@@ -246,6 +248,7 @@ def build_mcp_server(
                 kind=kind,
                 include_history=include_history,
             ),
+            reranker=app.reranker,
         )
         return [
             {
@@ -262,6 +265,7 @@ def build_mcp_server(
                 "superseded_by": h.superseded_by,
                 "stale": h.stale,
                 "dirty": h.dirty,
+                "dirty_reason": h.dirty_reason,
                 "trust": h.trust.value,
                 "score": round(h.score, 4),
                 "snippet": h.text[:600],
@@ -353,6 +357,7 @@ def build_mcp_server(
         return {
             "question": ans.question,
             "answered": ans.answered,
+            "abstention_reason": ans.abstention_reason,
             "answer": ans.text,
             "citations": [
                 {
@@ -382,10 +387,48 @@ def build_mcp_server(
         }
 
     @mcp.tool(annotations=READ_ONLY)
-    def get_context(ctx: Context | None = None) -> str:
-        """Return the session-start knowledge summary for clients that do not load MCP instructions."""
+    def get_context(
+        query: str | None = None,
+        max_tokens: int = 2000,
+        subject: str | None = None,
+        include_history: bool = False,
+        ctx: Context | None = None,
+    ) -> str | dict[str, Any]:
+        """Return session-start summary (if query omitted) or whole-envelope token-budgeted context."""
         caller = current_caller(ctx, "mcp:get_context")
+        if query and query.strip():
+            env = build_query_context(
+                app,
+                query.strip(),
+                caller.groups,
+                max_tokens=max(64, min(max_tokens, 32000)),
+                filters=SearchFilters(subject=subject, include_history=include_history),
+            )
+            return env.to_dict()
         return build_context(app, caller)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def bisect_search(
+        query: str,
+        target_id: str,
+        k: int = 8,
+        subject: str | None = None,
+        include_history: bool = False,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Explain why a target document/unit missed top-k for `query` (reviewer/admin only)."""
+        caller = current_caller(ctx, "mcp:bisect_search")
+        if not caller.is_reviewer:
+            raise ToolError("reviewer or admin role required")
+        return bisect_retrieval(
+            app,
+            query,
+            target_id,
+            caller.groups,
+            k=max(1, min(k, 50)),
+            filters=SearchFilters(subject=subject, include_history=include_history),
+            allow_acl_diagnostics=caller.is_admin,
+        ).to_dict()
 
     @mcp.tool(annotations=REPORTS)
     def flag_knowledge(

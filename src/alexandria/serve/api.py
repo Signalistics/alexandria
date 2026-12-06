@@ -33,8 +33,10 @@ from ..security.acl import combine, normalize, visible
 from ..security.auth import SESSION_COOKIE
 from ..sleep.cycle import run_sleep
 from ..sleep.review import approve, describe_change, reject, retire_unit, verify_unit
+from ..store.bisect import bisect_retrieval
 from ..store.search import SearchFilters, hybrid_search
 from .answer import ask
+from .context import build_query_context
 from .mcp_server import REQUEST_CALLER, build_mcp_server
 
 if TYPE_CHECKING:
@@ -279,6 +281,7 @@ def create_app(app: App) -> FastAPI:
                 kind=kind,
                 include_history=include_history,
             ),
+            reranker=app.reranker,
         )
         return [
             {
@@ -295,6 +298,7 @@ def create_app(app: App) -> FastAPI:
                 "superseded_by": h.superseded_by,
                 "stale": h.stale,
                 "dirty": h.dirty,
+                "dirty_reason": h.dirty_reason,
                 "trust": h.trust.value,
                 "score": round(h.score, 4),
                 "similarity": round(h.similarity, 4),
@@ -317,6 +321,7 @@ def create_app(app: App) -> FastAPI:
         return {
             "question": ans.question,
             "answered": ans.answered,
+            "abstention_reason": ans.abstention_reason,
             "answer": ans.text,
             "latency_ms": ans.latency_ms,
             "citations": [
@@ -333,6 +338,45 @@ def create_app(app: App) -> FastAPI:
                 for c in ans.citations
             ],
         }
+
+    @api.get("/api/context")
+    def context_endpoint(
+        q: str = Query(..., min_length=1),
+        max_tokens: int = Query(2000, ge=64, le=32000),
+        k: int = Query(12, ge=1, le=30),
+        subject: str | None = None,
+        include_history: bool = False,
+        caller: Caller = Depends(resolve_request_caller),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:context")
+        return build_query_context(
+            app,
+            q,
+            caller.groups,
+            max_tokens=max_tokens,
+            k=k,
+            filters=SearchFilters(subject=subject, include_history=include_history),
+        ).to_dict()
+
+    @api.get("/api/bisect")
+    def bisect_endpoint(
+        q: str = Query(..., min_length=1),
+        target: str = Query(..., min_length=1),
+        k: int = Query(8, ge=1, le=50),
+        subject: str | None = None,
+        include_history: bool = False,
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:bisect")
+        return bisect_retrieval(
+            app,
+            q,
+            target,
+            caller.groups,
+            k=k,
+            filters=SearchFilters(subject=subject, include_history=include_history),
+            allow_acl_diagnostics=caller.is_admin,
+        ).to_dict()
 
     # -- documents & units --------------------------------------------------------------------
 

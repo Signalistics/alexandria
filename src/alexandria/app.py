@@ -17,6 +17,7 @@ from .security.auth import AuthResolver
 from .store.embed import Embedder, build_embedder
 from .store.git_store import GitStore
 from .store.index import Index
+from .store.rerank import Reranker, build_reranker
 from .store.vectors import (
     VectorPoint,
     VectorStore,
@@ -34,6 +35,7 @@ class App:
         cfg: Config,
         *,
         embedder: Embedder | None = None,
+        reranker: Reranker | None = None,
         vectors: VectorStore | None = None,
         llm: LLM | None = None,
     ) -> None:
@@ -44,6 +46,7 @@ class App:
         self.git_store.init()
         self.index = Index(self.data_dir / "index.db")
         self.embedder: Embedder = embedder or build_embedder(cfg.embedding)
+        self.reranker: Reranker = reranker or build_reranker(cfg.reranker)
         self.vectors: VectorStore = vectors or build_vector_store(cfg.vector_store, self.index)
         self.llm: LLM = llm or LLMRouter(cfg.llm, index=self.index)
         self.auth = AuthResolver(cfg.auth, default_groups=cfg.serve.default_groups)
@@ -112,6 +115,7 @@ class App:
                 existing = self.index.get_unit(git_unit.id)
                 if existing is not None:
                     git_unit.dirty = existing.dirty
+                    git_unit.dirty_reason = existing.dirty_reason
                 else:
                     # Recompute dirty flag against Layer 1 documents when rebuilding into a fresh DB.
                     doc_refs = [s for s in git_unit.sources if not s.doc_id.startswith(("signal:", "unit:"))]
@@ -120,7 +124,17 @@ class App:
                         or (bool(s.doc_hash) and d.content_hash != s.doc_hash)
                         for s in doc_refs
                     )
+                    if git_unit.dirty:
+                        git_unit.dirty_reason = "source changed before reindex"
                 self.index.upsert_unit(git_unit, None)
+
+            # Propagate dirty flags transitively across Layer 2 unit_dependencies and missing/retired premises.
+            bad_premises = [
+                u.id for u in self.index.list_units() if u.dirty or u.status.value in ("superseded", "archived")
+            ]
+            bad_premises.extend(self.index.missing_dependency_targets())
+            if bad_premises:
+                self.index.mark_units_dirty_cascade(bad_premises, include_seeds=False)
 
             chunks = self.index.all_chunks()
             if chunks:

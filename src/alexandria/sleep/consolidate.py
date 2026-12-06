@@ -17,6 +17,7 @@ from ..model import (
     KnowledgeUnit,
     Op,
     SourceRef,
+    TrustLevel,
     UnitKind,
     UnitStatus,
     utcnow,
@@ -24,6 +25,7 @@ from ..model import (
 from ..security import acl as acl_mod
 from ..store.embed import Vector
 from ..store.vectors import SearchFilters
+from .corroboration import shares_ancestry
 from .prompts import CONSOLIDATE_SYSTEM, consolidation_schema
 
 if TYPE_CHECKING:
@@ -285,6 +287,16 @@ class Consolidator:
                     f"merging into {target.id} would drop {', '.join(dropped_list)}; kept separate. {rationale}",
                     conf,
                 )
+            shared_nodes, anc_overflow = shares_ancestry(self.app, cand, target, working=self.working)
+            has_non_author_overlap = anc_overflow or any(not n.startswith("author:") for n in shared_nodes)
+            has_untrusted_source = any(s.trust != TrustLevel.INTERNAL for s in cand.sources)
+            is_non_independent = has_non_author_overlap or (has_untrusted_source and bool(shared_nodes))
+            merge_rationale = rationale
+            if is_non_independent:
+                anc_preview = ", ".join(shared_nodes[:4])
+                merge_rationale = (
+                    f"non-independent corroboration (shared ancestry: {anc_preview}); held for review. {rationale}"
+                )
             unit = target.model_copy(
                 update={
                     "title": (out.title or "").strip() or target.title if op == Op.UPDATE else target.title,
@@ -292,8 +304,12 @@ class Consolidator:
                     "sources": _merge_sources(target.sources, cand.sources),
                     "topics": _union(target.topics, cand.topics)[:5],
                     "entities": _union(target.entities, cand.entities)[:15],
-                    "confidence": max(target.confidence, cand.confidence),
+                    "depends_on": _union(target.depends_on, cand.depends_on),
+                    "confidence": (
+                        target.confidence if is_non_independent else max(target.confidence, cand.confidence)
+                    ),
                     "dirty": False,
+                    "dirty_reason": None,
                     "version": target.version + 1,
                     "updated_at": now,
                     "generated_by": (
@@ -303,7 +319,10 @@ class Consolidator:
                     ),
                 }
             )
-            return self._change(op, unit, cand, [target], rationale, conf)
+            chg = self._change(op, unit, cand, [target], merge_rationale, conf)
+            if is_non_independent:
+                chg.shared_ancestry = True
+            return chg
 
         # SUPERSEDE or CONTRADICT
         challenger = cand.to_unit()

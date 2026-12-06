@@ -221,6 +221,7 @@ class SourceRef(BaseModel):
 
     doc_id: str
     doc_hash: str = ""
+    content_sha256: str = ""
     chunk_id: str | None = None
     uri: str
     title: str = ""
@@ -245,6 +246,8 @@ class KnowledgeUnit(BaseModel):
     sources: list[SourceRef] = Field(default_factory=list)
     status: UnitStatus = UnitStatus.ACTIVE
     dirty: bool = False
+    dirty_reason: str | None = None
+    depends_on: list[str] = Field(default_factory=list)
     supersedes: list[str] = Field(default_factory=list)
     superseded_by: str | None = None
     valid_from: datetime | None = None
@@ -294,11 +297,13 @@ class Candidate(BaseModel):
     subject: str = "general"
     topics: list[str] = Field(default_factory=list)
     entities: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
     sources: list[SourceRef] = Field(default_factory=list)
     confidence: float = 0.5
     acl: list[str] = Field(default_factory=lambda: [EVERYONE])
     valid_from: datetime | None = None
     quarantine: bool = False
+    shared_ancestry: bool = False
     distill_mode: DistillMode = DistillMode.AUTO
     from_signal: str | None = None
     target_hint: str | None = None
@@ -318,6 +323,7 @@ class Candidate(BaseModel):
             subject=self.subject,
             topics=list(self.topics),
             entities=list(self.entities),
+            depends_on=list(self.depends_on),
             sources=list(self.sources),
             status=UnitStatus.ACTIVE,
             valid_from=self.valid_from,
@@ -343,6 +349,7 @@ class Change(BaseModel):
     confidence: float = 0.5
     signal_id: str | None = None
     quarantine: bool = False
+    shared_ancestry: bool = False
     distill_mode: DistillMode = DistillMode.AUTO
     created_at: datetime = Field(default_factory=utcnow)
     decided_at: datetime | None = None

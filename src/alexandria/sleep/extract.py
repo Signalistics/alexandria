@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from ..errors import LLMTruncated
 from ..ingest.traces import AGENT, speaker_of
-from ..model import Candidate, Chunk, DistillMode, Signal, SignalKind, SourceRef, TrustLevel, UnitKind
+from ..model import Candidate, Chunk, DistillMode, Signal, SignalKind, SourceRef, TrustLevel, UnitKind, sha256
 from ..security import acl as acl_mod
 from .prompts import EXTRACT_SYSTEM, MAX_CANDIDATES, TRACE_EXTRACT_SYSTEM, ExtractionOut
 
@@ -177,9 +177,10 @@ def _extract(app: App, chunks: list[Chunk], *, trace: bool) -> tuple[list[Candid
 
     by_label = {f"C{i}": c for i, c in enumerate(chunks, 1)}
     by_id = {c.id: c for c in chunks}
-    doc_hashes = {
-        c.doc_id: (d.content_hash if (d := app.index.get_document(c.doc_id, include_traces=True)) else "")
-        for c in chunks
+    doc_map = {c.doc_id: app.index.get_document(c.doc_id, include_traces=True) for c in chunks}
+    doc_hashes = {did: (d.content_hash if d is not None else "") for did, d in doc_map.items()}
+    doc_text_shas = {
+        did: (sha256(_norm(d.text)) if d is not None and d.text.strip() else "") for did, d in doc_map.items()
     }
     kept: list[Candidate] = []
     dropped = 0
@@ -188,6 +189,7 @@ def _extract(app: App, chunks: list[Chunk], *, trace: bool) -> tuple[list[Candid
         return SourceRef(
             doc_id=chunk.doc_id,
             doc_hash=doc_hashes.get(chunk.doc_id, ""),
+            content_sha256=doc_text_shas.get(chunk.doc_id, "") or sha256(_norm(chunk.text)),
             chunk_id=chunk.id,
             uri=chunk.doc_uri,
             title=chunk.doc_title,

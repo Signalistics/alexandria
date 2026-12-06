@@ -13,7 +13,6 @@ import numpy as np
 from ..config import VectorStoreConfig
 from ..errors import ConfigError
 from ..model import ADMIN, EVERYONE, Chunk, KnowledgeUnit, UnitKind, UnitStatus
-from ..security.acl import visible
 from .embed import Vector
 from .index import Index
 
@@ -164,18 +163,24 @@ class SqliteVectorStore:
         min_similarity: float = 0.05,
         filters: SearchFilters | None = None,
     ) -> list[VectorHit]:
+        flt = filters or SearchFilters()
         if layer == "chunk":
-            rows = [
-                (ch.id, vec)
-                for ch, vec in self.index.chunk_vector_rows()
-                if visible(ch.acl, groups) and chunk_matches_filters(ch, filters)
-            ]
+            rows = self.index.chunk_vector_candidates(
+                groups,
+                subject=flt.subject,
+                topic=flt.topic,
+                bucket=flt.bucket,
+                include_history=flt.include_history,
+            )
         else:
-            rows = [
-                (u.id, vec)
-                for u, vec in self.index.unit_vector_rows()
-                if visible(u.acl, groups) and unit_matches_filters(u, filters)
-            ]
+            rows = self.index.unit_vector_candidates(
+                groups,
+                layer=flt.layer,
+                subject=flt.subject,
+                topic=flt.topic,
+                kind=flt.kind,
+                include_history=flt.include_history,
+            )
         if not rows:
             return []
         mat = np.vstack([v for _, v in rows])

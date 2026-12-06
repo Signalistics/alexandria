@@ -75,6 +75,7 @@ def refresh_briefs(app: App, subjects: set[str]) -> tuple[list[KnowledgeUnit], i
                         update={
                             "status": UnitStatus.ARCHIVED,
                             "dirty": False,
+                            "dirty_reason": None,
                             "version": existing_brief.version + 1,
                             "updated_at": utcnow(),
                         }
@@ -94,6 +95,7 @@ def refresh_briefs(app: App, subjects: set[str]) -> tuple[list[KnowledgeUnit], i
                             update={
                                 "status": UnitStatus.ARCHIVED,
                                 "dirty": False,
+                                "dirty_reason": None,
                                 "version": existing.version + 1,
                                 "updated_at": utcnow(),
                             }

@@ -118,7 +118,8 @@ class LLMConfig(BaseModel):
     num_ctx: int = 8192
     think: bool = False
     temperature: float = 0.1
-    max_tokens: int = 2048
+    max_tokens: int = 4096
+    extra_body: dict[str, Any] = Field(default_factory=dict)
     providers: dict[str, ProviderConfig] = Field(default_factory=dict)
     models: dict[str, str | ModelRef] = Field(
         default_factory=lambda: {"fast": "qwen3:4b", "strong": "qwen3:8b", "answer": "qwen3:8b"}
@@ -135,6 +136,7 @@ class LLMConfig(BaseModel):
                 timeout_s=self.timeout_s,
                 num_ctx=self.num_ctx,
                 think=self.think,
+                extra_body=dict(self.extra_body),
             )
         if name not in self.providers:
             raise ConfigError(f"unknown LLM provider: {name!r}")
@@ -165,6 +167,22 @@ class EmbeddingConfig(BaseModel):
     query_prefix: str = ""
     document_prefix: str = ""
     timeout_s: float = 60.0
+
+    def api_key(self) -> str | None:
+        if not self.api_key_env:
+            return None
+        val = os.environ.get(self.api_key_env, "").strip()
+        return val or None
+
+
+class RerankerConfig(BaseModel):
+    provider: Literal["none", "api", "fastembed"] = "none"
+    flavor: Literal["cohere", "tei"] = "cohere"
+    base_url: str = "http://127.0.0.1:8081"
+    api_key_env: str | None = None
+    model: str = "BAAI/bge-reranker-base"
+    top_n: int = 20
+    timeout_s: float = 30.0
 
     def api_key(self) -> str | None:
         if not self.api_key_env:
@@ -216,7 +234,7 @@ class ChunkingConfig(BaseModel):
 
 
 class SleepConfig(BaseModel):
-    batch_chunks: int = 8
+    batch_chunks: int = 4
     max_chunks_per_run: int = 200
     min_chunk_chars: int = 40
     similar_k: int = 6
@@ -270,6 +288,7 @@ class Config(BaseModel):
     auto: AutoConfig = Field(default_factory=AutoConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
+    reranker: RerankerConfig = Field(default_factory=RerankerConfig)
     vector_store: VectorStoreConfig = Field(default_factory=VectorStoreConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     serve: ServeConfig = Field(default_factory=ServeConfig)

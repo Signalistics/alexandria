@@ -124,7 +124,7 @@ def rehearse(app: App, run_id: str, touched: set[str]) -> RehearsalReport:
 
 
 def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
-    """Reconcile dirty units whose sources edited/vanished and propose ARCHIVE for orphaned units."""
+    """Reconcile dirty units whose sources/premises changed and propose ARCHIVE for orphaned units."""
     rep = PruneReport()
     pending_targets = {
         tid
@@ -133,6 +133,7 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
         for tid in chg.target_ids
     }
 
+    # Pass 1: orphan check (all Layer 1 source docs deleted -> propose ARCHIVE once).
     for u in app.index.list_units(statuses=[UnitStatus.ACTIVE.value]):
         if u.kind == UnitKind.BRIEF or not u.sources:
             continue
@@ -140,54 +141,79 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
         if not doc_refs:
             continue
         live_docs = [d for s in doc_refs if (d := app.index.get_document(s.doc_id, include_traces=True)) is not None]
+        if not live_docs and u.id not in pending_targets:
+            archived = u.model_copy(
+                update={
+                    "status": UnitStatus.ARCHIVED,
+                    "dirty": False,
+                    "dirty_reason": None,
+                    "version": u.version + 1,
+                    "updated_at": utcnow(),
+                }
+            )
+            chg = Change(
+                run_id=run_id,
+                op=Op.ARCHIVE,
+                needs_review=True,
+                unit=archived,
+                target_ids=[u.id],
+                target_versions={u.id: u.version},
+                rationale="all source documents for this unit were deleted",
+                confidence=1.0,
+            )
+            app.index.save_change(chg)
+            rep.archive_proposals.append(chg)
+            pending_targets.add(u.id)
 
-        # All source docs deleted -> propose ARCHIVE for human review (once).
-        if not live_docs:
-            if u.id not in pending_targets:
-                archived = u.model_copy(
-                    update={
-                        "status": UnitStatus.ARCHIVED,
-                        "dirty": False,
-                        "version": u.version + 1,
-                        "updated_at": utcnow(),
-                    }
-                )
-                chg = Change(
-                    run_id=run_id,
-                    op=Op.ARCHIVE,
-                    needs_review=True,
-                    unit=archived,
-                    target_ids=[u.id],
-                    target_versions={u.id: u.version},
-                    rationale="all source documents for this unit were deleted",
-                    confidence=1.0,
-                )
-                app.index.save_change(chg)
-                rep.archive_proposals.append(chg)
-            continue
+    # Pass 2: fixed-point dirty reconciliation so premise -> dependent chains clean in one cycle.
+    for _pass in range(10):
+        progress = 0
+        for u in app.index.dirty_units():
+            if u.kind == UnitKind.BRIEF:
+                continue
+            # Check declared Layer 2 premise dependencies first.
+            broken_premise: str | None = None
+            for dep_id in u.depends_on:
+                prem = app.index.get_unit(dep_id)
+                if prem is None or prem.status != UnitStatus.ACTIVE or prem.dirty:
+                    status_label = "missing" if prem is None else ("dirty" if prem.dirty else prem.status.value)
+                    broken_premise = f"premise {dep_id} is {status_label}"
+                    break
+            if broken_premise is not None:
+                if u.dirty_reason != broken_premise:
+                    app.index.set_unit_dirty_reason(u.id, broken_premise)
+                continue
 
-        # Dirty unit whose source docs still exist: require ALL live cited docs to still support their quotes.
-        if u.dirty:
+            doc_refs = [s for s in u.sources if not s.doc_id.startswith(("signal:", "unit:"))]
+            if not doc_refs:
+                # Signal/premise-only unit whose premises are all active & clean.
+                app.index.mark_unit_clean(u.id)
+                app.vectors.set_units_dirty([u.id], dirty=False)
+                rep.dirty_reconciled += 1
+                progress += 1
+                continue
+
             live_pairs = [
                 (s, d) for s in doc_refs if (d := app.index.get_document(s.doc_id, include_traces=True)) is not None
             ]
-            all_supported = bool(live_pairs) and all(
-                (not s.quote or quote_supported(s.quote, d.text)) for s, d in live_pairs
-            )
+            if not live_pairs:
+                continue
+            all_supported = all((not s.quote or quote_supported(s.quote, d.text)) for s, d in live_pairs)
             if all_supported and len(live_pairs) == len(doc_refs):
                 hash_by_doc = {d.id: d.content_hash for _, d in live_pairs}
                 updated_sources = [
                     s.model_copy(update={"doc_hash": hash_by_doc.get(s.doc_id, s.doc_hash)}) for s in u.sources
                 ]
-                app.save_unit(u.model_copy(update={"sources": updated_sources, "dirty": False}))
+                app.save_unit(u.model_copy(update={"sources": updated_sources, "dirty": False, "dirty_reason": None}))
                 app.vectors.set_units_dirty([u.id], dirty=False)
                 rep.dirty_reconciled += 1
+                progress += 1
             elif u.id not in pending_targets:
-                # Cited passage vanished after a doc edit -> propose ARCHIVE for human review.
                 archived = u.model_copy(
                     update={
                         "status": UnitStatus.ARCHIVED,
                         "dirty": False,
+                        "dirty_reason": None,
                         "version": u.version + 1,
                         "updated_at": utcnow(),
                     }
@@ -204,4 +230,7 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
                 )
                 app.index.save_change(chg)
                 rep.archive_proposals.append(chg)
+                pending_targets.add(u.id)
+        if progress == 0:
+            break
     return rep

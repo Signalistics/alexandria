@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from ..model import Signal, SignalKind, TrustLevel
-from ..store.search import SearchFilters, SearchHit, hybrid_search
+from ..store.search import AbstentionReason, SearchFilters, SearchHit, hybrid_search, hybrid_search_with_diagnostics
 
 if TYPE_CHECKING:
     from ..app import App
@@ -50,6 +50,7 @@ class Answer:
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     latency_ms: int = 0
+    abstention_reason: AbstentionReason = None
 
 
 def _format_block(n: int, hit: SearchHit) -> tuple[Citation, str]:
@@ -73,7 +74,8 @@ def _format_block(n: int, hit: SearchHit) -> tuple[Citation, str]:
     if hit.stale:
         tags.append("STALE: not re-confirmed recently")
     if hit.dirty:
-        tags.append("SOURCE CHANGED since last distillation: prefer fresh document blocks")
+        reason_suffix = f" ({hit.dirty_reason})" if hit.dirty_reason else ""
+        tags.append(f"SOURCE CHANGED since last distillation{reason_suffix}: prefer fresh document blocks")
     if hit.superseded_by:
         tags.append(f"SUPERSEDED BY {hit.superseded_by}")
     if hit.trust == TrustLevel.EXTERNAL:
@@ -109,6 +111,7 @@ def gather_context(
         groups,
         k=k_briefs,
         filters=SearchFilters(layer="briefs", subject=subject, include_history=include_history),
+        reranker=app.reranker,
     )
     units = hybrid_search(
         app.index,
@@ -118,6 +121,7 @@ def gather_context(
         groups,
         k=k_units,
         filters=SearchFilters(layer="units", subject=subject, include_history=include_history),
+        reranker=app.reranker,
     )
     units = [u for u in units if u.kind != "brief"]
     docs = hybrid_search(
@@ -128,6 +132,7 @@ def gather_context(
         groups,
         k=k_docs,
         filters=SearchFilters(layer="docs", subject=subject, include_history=include_history),
+        reranker=app.reranker,
     )
 
     clean_briefs = [h for h in briefs if not h.dirty]
@@ -164,11 +169,23 @@ def ask(
         include_history=include_history,
     )
     if not items:
+        _, abstention = hybrid_search_with_diagnostics(
+            app.index,
+            app.vectors,
+            app.embedder,
+            question,
+            groups,
+            k=1,
+            filters=SearchFilters(subject=subject, include_history=include_history),
+            reranker=app.reranker,
+        )
+        reason = abstention or "no_candidates"
         ans = Answer(
             question=question,
             text="I don't know: nothing in the indexed library or knowledge base you can access covers this.",
             answered=False,
             latency_ms=int((time.perf_counter() - t0) * 1000),
+            abstention_reason=reason,
         )
         if log:
             app.index.add_signal(Signal(kind=SignalKind.UNANSWERED, text=question, reporter=caller, acl=list(groups)))

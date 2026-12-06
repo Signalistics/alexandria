@@ -24,6 +24,7 @@ from .serve.api import create_app
 from .serve.mcp_server import build_mcp_server
 from .sleep.cycle import run_sleep
 from .sleep.review import approve, clear_regression, describe_change, reject, retire_unit, verify_unit
+from .store.bisect import bisect_retrieval
 from .store.search import SearchFilters, hybrid_search
 
 cli = typer.Typer(name="alexandria", no_args_is_help=True, help="Alexandria Knowledge & RAG Engine")
@@ -114,6 +115,7 @@ def cmd_search(
                 bucket=bucket,
                 include_history=include_history,
             ),
+            reranker=app.reranker,
         )
         if not hits:
             console.print("No matching results.")
@@ -496,6 +498,34 @@ def cmd_export_dream(
     try:
         res = export_dream(app, out_path)
         console.print_json(json.dumps(res, indent=2))
+    finally:
+        app.close()
+
+
+@cli.command("bisect")
+def cmd_bisect(
+    query: str = typer.Argument(..., help="Search query to debug"),
+    target: str = typer.Option(..., "--target", "-t", help="Expected doc_id, chunk_id, unit_id, or relative URI"),
+    k: int = typer.Option(8, "--k", "-k"),
+    subject: str | None = typer.Option(None, "--subject"),
+    groups: str = typer.Option(EVERYONE, "--as", help="Comma-separated ACL groups"),
+    include_history: bool = typer.Option(False, "--history"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Explain why a target document or distilled unit missed top-k for a query."""
+    app = open_app(config)
+    try:
+        caller_groups = [g.strip() for g in groups.split(",") if g.strip()]
+        rep = bisect_retrieval(
+            app,
+            query,
+            target,
+            caller_groups,
+            k=k,
+            filters=SearchFilters(subject=subject, include_history=include_history),
+            allow_acl_diagnostics=True,
+        )
+        console.print_json(json.dumps(rep.to_dict(), indent=2))
     finally:
         app.close()
 
