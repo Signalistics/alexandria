@@ -5,12 +5,13 @@ from __future__ import annotations
 import collections
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from ..auto import Scheduler
@@ -32,7 +33,16 @@ from ..people import build_digest, find_experts
 from ..security.acl import combine, normalize, visible
 from ..security.auth import SESSION_COOKIE
 from ..sleep.cycle import run_sleep
-from ..sleep.review import approve, describe_change, reject, retire_unit, verify_unit
+from ..sleep.review import (
+    REGRESSION_KEY,
+    approve,
+    clear_regression,
+    describe_change,
+    edit_unit,
+    reject,
+    retire_unit,
+    verify_unit,
+)
 from ..store.bisect import bisect_retrieval
 from ..store.search import SearchFilters, hybrid_search
 from .answer import ask
@@ -79,6 +89,15 @@ class NoteBody(BaseModel):
     note: str | None = None
 
 
+class EditUnitBody(BaseModel):
+    title: str | None = None
+    body: str | None = None
+    note: str | None = None
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
 def _build_transport_security(app: App) -> Any | None:
     try:
         from mcp.server.transport_security import TransportSecuritySettings
@@ -103,6 +122,40 @@ def _build_transport_security(app: App) -> Any | None:
     return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=allowed)
 
 
+def _is_csrf_violation(
+    method: str,
+    headers: Any,
+    *,
+    public_url: str | None = None,
+) -> bool:
+    """Detect cross-site / sibling-port CSRF on browser-authenticated non-idempotent requests."""
+    if method.upper() in ("GET", "HEAD", "OPTIONS"):
+        return False
+    auth_hdr = str(headers.get("authorization") or "").strip().lower()
+    if auth_hdr.startswith("bearer "):
+        return False
+
+    sfs = str(headers.get("sec-fetch-site") or "").strip().lower()
+    if sfs and sfs not in ("same-origin", "none"):
+        return True
+
+    origin = str(headers.get("origin") or "").strip()
+    if origin:
+        parsed_origin = urlparse(origin)
+        origin_netloc = parsed_origin.netloc.lower()
+        allowed: set[str] = set()
+        host_hdr = str(headers.get("host") or "").strip().lower()
+        if host_hdr:
+            allowed.add(host_hdr)
+        if public_url:
+            pub_netloc = urlparse(public_url).netloc.lower()
+            if pub_netloc:
+                allowed.add(pub_netloc)
+        if not origin_netloc or (allowed and origin_netloc not in allowed):
+            return True
+    return False
+
+
 def _wrap_mcp_asgi(app: App, inner: Any) -> Any:
     """Pure ASGI auth wrapper for Streamable HTTP MCP (safe for SSE, no BaseHTTPMiddleware buffering)."""
 
@@ -111,12 +164,19 @@ def _wrap_mcp_asgi(app: App, inner: Any) -> Any:
             await inner(scope, receive, send)
             return
         headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+        if _is_csrf_violation(str(scope.get("method", "GET")), headers, public_url=app.cfg.serve.public_url):
+            resp = JSONResponse(status_code=403, content={"detail": "cross-site write blocked"})
+            await resp(scope, receive, send)
+            return
         cookie_token: str | None = None
         if "cookie" in headers:
-            jar = SimpleCookie()
-            jar.load(headers["cookie"])
-            if SESSION_COOKIE in jar:
-                cookie_token = jar[SESSION_COOKIE].value
+            jar: SimpleCookie[str] = SimpleCookie()
+            try:
+                jar.load(headers["cookie"])
+                if SESSION_COOKIE in jar:
+                    cookie_token = jar[SESSION_COOKIE].value
+            except CookieError:
+                cookie_token = None
         client = scope.get("client")
         client_ip = client[0] if client else None
         try:
@@ -173,7 +233,12 @@ def create_app(app: App) -> FastAPI:
 
     api = FastAPI(title=f"{app.cfg.name} — Alexandria Engine", version="0.1.0", lifespan=lifespan)
 
+    def _enforce_csrf(request: Request) -> None:
+        if _is_csrf_violation(request.method, request.headers, public_url=app.cfg.serve.public_url):
+            raise HTTPException(status_code=403, detail="cross-site write blocked")
+
     def resolve_request_caller(request: Request) -> Caller:
+        _enforce_csrf(request)
         client_ip = request.client.host if request.client else None
         cookie_token = request.cookies.get(SESSION_COOKIE)
         try:
@@ -191,6 +256,11 @@ def create_app(app: App) -> FastAPI:
             raise HTTPException(status_code=403, detail="reviewer or admin role required")
         return caller
 
+    def require_admin(caller: Caller = Depends(resolve_request_caller)) -> Caller:
+        if not caller.is_admin:
+            raise HTTPException(status_code=403, detail="admin role required")
+        return caller
+
     @api.exception_handler(ForbiddenError)
     async def _forbidden(_req: Request, exc: ForbiddenError) -> JSONResponse:
         return JSONResponse(status_code=403, content={"detail": str(exc)})
@@ -205,23 +275,31 @@ def create_app(app: App) -> FastAPI:
     def health() -> dict[str, str]:
         return {"status": "ok", "name": app.cfg.name}
 
+    @api.get("/api/auth/info")
+    def auth_info() -> dict[str, str]:
+        return {"name": app.cfg.name, "auth_mode": app.cfg.auth.mode}
+
     @api.post("/api/auth/login")
-    def login(body: LoginBody, response: Response) -> dict[str, Any]:
+    def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
+        _enforce_csrf(request)
         caller = app.auth.resolve_token(body.key.strip(), key_lookup=app.index.lookup_api_key)
         if caller is None:
             raise HTTPException(status_code=401, detail="invalid API key")
+        is_https = bool(app.cfg.serve.public_url and app.cfg.serve.public_url.startswith("https://"))
         response.set_cookie(
             key=SESSION_COOKIE,
             value=body.key.strip(),
             httponly=True,
             samesite="lax",
-            secure=bool(app.cfg.serve.public_url and app.cfg.serve.public_url.startswith("https://")),
+            secure=is_https,
         )
         return {"name": caller.name, "groups": caller.groups, "role": caller.role.value}
 
     @api.post("/api/auth/logout")
-    def logout(response: Response) -> dict[str, bool]:
-        response.delete_cookie(SESSION_COOKIE)
+    def logout(request: Request, response: Response) -> dict[str, bool]:
+        _enforce_csrf(request)
+        is_https = bool(app.cfg.serve.public_url and app.cfg.serve.public_url.startswith("https://"))
+        response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="lax", secure=is_https)
         return {"ok": True}
 
     @api.get("/api/auth/me")
@@ -461,6 +539,36 @@ def create_app(app: App) -> FastAPI:
             raise HTTPException(status_code=404, detail="unit not found")
         return u.model_dump(mode="json")
 
+    @api.get("/api/units/{unit_id}/history")
+    def unit_history_endpoint(
+        unit_id: str,
+        caller: Caller = Depends(resolve_request_caller),
+    ) -> list[dict[str, str]]:
+        app.index.log_call(caller.name, "api:unit_history")
+        u = app.index.get_unit(unit_id)
+        if u is None or not visible(u.acl, caller.groups) or (u.status == UnitStatus.DRAFT and not caller.is_reviewer):
+            raise HTTPException(status_code=404, detail="unit not found")
+        return app.git_store.history(u)
+
+    @api.patch("/api/units/{unit_id}")
+    def edit_unit_endpoint(
+        unit_id: str,
+        body: EditUnitBody,
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:edit_unit")
+        u = app.index.get_unit(unit_id)
+        if u is None or not visible(u.acl, caller.groups):
+            raise HTTPException(status_code=404, detail="unit not found")
+        return edit_unit(
+            app,
+            unit_id,
+            by=caller.name,
+            title=body.title,
+            body=body.body,
+            note=body.note,
+        ).model_dump(mode="json")
+
     # -- lint, flags, ingest ------------------------------------------------------------------
 
     @api.get("/api/lint")
@@ -559,11 +667,17 @@ def create_app(app: App) -> FastAPI:
             if visible(s.acl, caller.groups)
         ]
         lint_items = [i.model_dump() for i in app.visible_lint_issues(caller)]
+        auto_applied = [
+            c.model_dump(mode="json")
+            for c in app.index.list_changes(status=ChangeStatus.APPLIED, limit=40)
+            if not c.needs_review and c.op.value != "NOOP" and _change_visible(c, caller)
+        ]
         return {
             "pending_changes": pending,
             "flags": flags,
             "gaps": gaps,
             "lint_issues": lint_items,
+            "auto_applied": auto_applied,
         }
 
     @api.post("/api/changes/{change_id}/approve")
@@ -634,6 +748,107 @@ def create_app(app: App) -> FastAPI:
         app.index.log_call(caller.name, "api:digest")
         return build_digest(app, caller, days=days)
 
+    @api.post("/api/signals/{signal_id}/dismiss")
+    def dismiss_signal_endpoint(
+        signal_id: str,
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:dismiss_signal")
+        sig = app.index.get_signal(signal_id)
+        if sig is None or not visible(sig.acl, caller.groups):
+            raise HTTPException(status_code=404, detail="signal not found")
+        app.index.set_signal_status(signal_id, SignalStatus.DISMISSED)
+        return {"id": signal_id, "status": SignalStatus.DISMISSED.value}
+
+    @api.post("/api/regression/clear")
+    def clear_regression_endpoint(caller: Caller = Depends(require_admin)) -> dict[str, bool]:
+        app.index.log_call(caller.name, "api:clear_regression")
+        clear_regression(app)
+        return {"cleared": True}
+
+    @api.get("/api/graph")
+    def graph_endpoint(
+        subject: str | None = None,
+        limit: int = Query(160, ge=10, le=400),
+        caller: Caller = Depends(resolve_request_caller),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:graph")
+        docs = [d for d in app.index.list_documents(subject=subject) if visible(d.acl, caller.groups)][:limit]
+        units = [
+            u
+            for u in app.index.list_units(subject=subject, statuses=[UnitStatus.ACTIVE.value])
+            if visible(u.acl, caller.groups)
+        ][:limit]
+        nodes: list[dict[str, Any]] = []
+        node_ids: set[str] = set()
+        for d in docs:
+            nodes.append(
+                {
+                    "id": d.id,
+                    "label": d.title,
+                    "layer": "doc",
+                    "kind": d.bucket,
+                    "subject": d.subject,
+                    "uri": d.uri,
+                }
+            )
+            node_ids.add(d.id)
+        for u in units:
+            nodes.append(
+                {
+                    "id": u.id,
+                    "label": u.title,
+                    "layer": "brief" if u.kind == UnitKind.BRIEF else "unit",
+                    "kind": u.kind.value,
+                    "subject": u.subject,
+                    "dirty": u.dirty,
+                }
+            )
+            node_ids.add(u.id)
+
+        edges: list[dict[str, str]] = []
+        seen_edges: set[tuple[str, str, str]] = set()
+        doc_ids = [d.id for d in docs]
+        for lk in app.index.doc_links_between(doc_ids):
+            if lk.source_doc_id in node_ids and lk.target_doc_id in node_ids and lk.source_doc_id != lk.target_doc_id:
+                key = (lk.source_doc_id, lk.target_doc_id, "wikilink")
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    edges.append({"source": lk.source_doc_id, "target": lk.target_doc_id, "type": "wikilink"})
+        for u in units:
+            for src in u.sources:
+                tgt = src.doc_id[5:] if src.doc_id.startswith("unit:") else src.doc_id
+                if tgt in node_ids and tgt != u.id:
+                    etype = "summarizes" if u.kind == UnitKind.BRIEF else "cites"
+                    key = (u.id, tgt, etype)
+                    if key not in seen_edges:
+                        seen_edges.add(key)
+                        edges.append({"source": u.id, "target": tgt, "type": etype})
+            for dep in u.depends_on:
+                if dep in node_ids and dep != u.id:
+                    key = (u.id, dep, "depends_on")
+                    if key not in seen_edges:
+                        seen_edges.add(key)
+                        edges.append({"source": u.id, "target": dep, "type": "depends_on"})
+        return {"nodes": nodes, "edges": edges}
+
+    @api.get("/api/factory")
+    def factory_endpoint(caller: Caller = Depends(require_admin)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:factory")
+        auto_applied = [
+            c.model_dump(mode="json")
+            for c in app.index.list_changes(status=ChangeStatus.APPLIED, limit=40)
+            if not c.needs_review and c.op.value != "NOOP" and _change_visible(c, caller)
+        ]
+        return {
+            "stats": app.index.stats(),
+            "regression_open": app.index.get_meta(REGRESSION_KEY),
+            "sleep_runs": app.index.recent_sleep_runs(limit=15),
+            "llm_usage": app.index.llm_usage_summary(),
+            "answers": app.index.answer_stats(),
+            "auto_applied": auto_applied,
+        }
+
     @api.get("/api/experts")
     def experts_endpoint(
         q: str = Query(..., min_length=1),
@@ -645,5 +860,35 @@ def create_app(app: App) -> FastAPI:
 
     if mcp_http_app is not None:
         api.mount("/mcp", _wrap_mcp_asgi(app, mcp_http_app))
+
+    if STATIC_DIR.is_dir():
+        _allowed_assets = {
+            "app.js": "application/javascript; charset=utf-8",
+            "styles.css": "text/css; charset=utf-8",
+        }
+        _ui_headers = {
+            "Cache-Control": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "SAMEORIGIN",
+        }
+
+        @api.get("/assets/{asset_name}", include_in_schema=False)
+        def ui_asset(asset_name: str) -> FileResponse:
+            media_type = _allowed_assets.get(asset_name)
+            if media_type is None:
+                raise HTTPException(status_code=404, detail="asset not found")
+            return FileResponse(STATIC_DIR / asset_name, media_type=media_type, headers=_ui_headers)
+
+        @api.get("/", include_in_schema=False)
+        def ui_index() -> FileResponse:
+            return FileResponse(
+                STATIC_DIR / "index.html",
+                headers={
+                    **_ui_headers,
+                    "Content-Security-Policy": (
+                        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'"
+                    ),
+                },
+            )
 
     return api

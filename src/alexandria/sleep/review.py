@@ -165,15 +165,21 @@ def approve(
 
         if change.unit is not None:
             updates: dict[str, object] = {}
-            if body:
-                updates["body"] = body.strip()
-            if title:
-                updates["title"] = title.strip()
+            if body is not None:
+                stripped_body = body.strip()
+                if stripped_body and stripped_body != change.unit.body:
+                    updates["body"] = stripped_body
+            if title is not None:
+                stripped_title = title.strip()
+                if stripped_title and stripped_title != change.unit.title:
+                    updates["title"] = stripped_title
             if redact_trace_quotes:
-                updates["sources"] = [
+                new_sources = [
                     s.model_copy(update={"quote": ""}) if s.trust == TrustLevel.TRACE else s
                     for s in change.unit.sources
                 ]
+                if new_sources != change.unit.sources:
+                    updates["sources"] = new_sources
             if updates:
                 updates["generated_by"] = f"human:{by}"
                 change.unit = change.unit.model_copy(update=updates)
@@ -234,6 +240,68 @@ def verify_unit(app: App, unit_id: str, by: str) -> KnowledgeUnit:
         )
         path = app.save_unit(updated)
         app.git_store.commit(f"Verify {u.id}: {u.title}\n\nVerified by {by}.", [path])
+        return updated
+
+
+def edit_unit(
+    app: App,
+    unit_id: str,
+    by: str,
+    *,
+    title: str | None = None,
+    body: str | None = None,
+    note: str | None = None,
+) -> KnowledgeUnit:
+    """Human edit of an active Layer 2 unit: commits to git, bumps version, refreshes doc_hash, cascades."""
+    with app.lock():
+        u = app.index.get_unit(unit_id)
+        if u is None:
+            raise ReviewError(f"no unit {unit_id}")
+        if u.status != UnitStatus.ACTIVE:
+            raise ReviewError(f"{unit_id} is {u.status.value}, not active")
+        if title is not None and not title.strip():
+            raise ReviewError("title cannot be empty")
+        if body is not None and not body.strip():
+            raise ReviewError("body cannot be empty")
+        new_title = title.strip() if title is not None else u.title
+        new_body = body.strip() if body is not None else u.body
+        content_changed = new_title != u.title or new_body != u.body
+        if not content_changed and not u.dirty:
+            return u
+
+        # Refresh doc_hash on live cited Layer 1 docs so a future reindex won't re-dirty the unit.
+        refreshed_sources = []
+        for s in u.sources:
+            if s.doc_id and not s.doc_id.startswith(("signal:", "unit:")):
+                live_doc = app.index.get_document(s.doc_id, include_traces=True)
+                if live_doc is not None and live_doc.content_hash != s.doc_hash:
+                    refreshed_sources.append(s.model_copy(update={"doc_hash": live_doc.content_hash}))
+                    continue
+            refreshed_sources.append(s)
+
+        now = utcnow()
+        updated = u.model_copy(
+            update={
+                "title": new_title,
+                "body": new_body,
+                "sources": refreshed_sources,
+                "dirty": False,
+                "dirty_reason": None,
+                "last_verified": now,
+                "verified_by": by,
+                "generated_by": f"human:{by}" if content_changed else u.generated_by,
+                "version": u.version + 1,
+                "updated_at": now,
+            }
+        )
+        path = app.save_unit(updated)
+        if content_changed:
+            app.index.deactivate_probes(u.id)
+            _cascade_dirty_dependents(app, [u.id], reason=f"premise {u.id} edited by {by}")
+        app.git_store.commit(
+            f"Edit {u.id}: {new_title}\n\nEdited by {by}." + (f"\n\n{note}" if note else ""),
+            [path],
+        )
         return updated
 
 

@@ -1309,6 +1309,11 @@ class Index:
 
     # -- Phase 2: sleep buffer, changes, runs, probes, unit usage -----------------------------
 
+    def get_signal(self, signal_id: str) -> Signal | None:
+        with self._lock:
+            row = self._conn.execute("SELECT data FROM signals WHERE id=?", (signal_id,)).fetchone()
+            return Signal.model_validate_json(row["data"]) if row else None
+
     def set_signal_status(self, signal_id: str, status: SignalStatus) -> None:
         with self.tx() as conn:
             row = conn.execute("SELECT data FROM signals WHERE id=?", (signal_id,)).fetchone()
@@ -1556,7 +1561,7 @@ class Index:
     def all_subjects(self) -> list[str]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT DISTINCT subject FROM documents WHERE deleted=0 "
+                "SELECT DISTINCT subject FROM documents WHERE deleted=0 AND connector != 'traces' "
                 "UNION SELECT DISTINCT subject FROM units WHERE status='active' ORDER BY 1"
             ).fetchall()
             return [str(r[0]) for r in rows]
@@ -1573,6 +1578,126 @@ class Index:
                     out.setdefault(str(r["subject"]), set()).add(str(t))
         return {k: sorted(v) for k, v in sorted(out.items())}
 
+    def doc_links_between(self, doc_ids: Sequence[str]) -> list[DocLink]:
+        """Return all resolved doc_links whose source AND target are both in `doc_ids`."""
+        if not doc_ids:
+            return []
+        unique = list(dict.fromkeys(doc_ids))
+        placeholders = ",".join("?" for _ in unique)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM doc_links WHERE source_doc_id IN ({placeholders}) "  # noqa: S608
+                f"AND target_doc_id IN ({placeholders})",
+                [*unique, *unique],
+            ).fetchall()
+        return [
+            DocLink(
+                source_doc_id=str(r["source_doc_id"]),
+                source_uri=str(r["source_uri"]),
+                target_raw=str(r["target_raw"]),
+                target_doc_id=r["target_doc_id"],
+                target_uri=r["target_uri"],
+                link_type=str(r["link_type"]),
+            )
+            for r in rows
+        ]
+
+    def all_doc_links(self, *, limit: int = 2000) -> list[DocLink]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM doc_links WHERE target_doc_id IS NOT NULL LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [
+            DocLink(
+                source_doc_id=str(r["source_doc_id"]),
+                source_uri=str(r["source_uri"]),
+                target_raw=str(r["target_raw"]),
+                target_doc_id=r["target_doc_id"],
+                target_uri=r["target_uri"],
+                link_type=str(r["link_type"]),
+            )
+            for r in rows
+        ]
+
+    def recent_sleep_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, started_at, finished_at, status, stats FROM sleep_runs ORDER BY started_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                stats_obj = json.loads(r["stats"]) if r["stats"] else {}
+            except Exception:
+                stats_obj = {}
+            out.append(
+                {
+                    "id": str(r["id"]),
+                    "started_at": str(r["started_at"]),
+                    "finished_at": str(r["finished_at"]) if r["finished_at"] else None,
+                    "status": str(r["status"]),
+                    "stats": stats_obj,
+                }
+            )
+        return out
+
+    def llm_usage_summary(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT model, purpose, COUNT(*) AS calls,
+                       SUM(CASE WHEN cached=1 THEN 1 ELSE 0 END) AS cached_calls,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       CAST(COALESCE(AVG(latency_ms), 0) AS INTEGER) AS avg_latency_ms
+                FROM llm_usage
+                GROUP BY model, purpose
+                ORDER BY calls DESC
+                LIMIT 30
+                """
+            ).fetchall()
+        return [
+            {
+                "model": str(r["model"]),
+                "purpose": str(r["purpose"]),
+                "calls": int(r["calls"]),
+                "cached_calls": int(r["cached_calls"]),
+                "prompt_tokens": int(r["prompt_tokens"]),
+                "completion_tokens": int(r["completion_tokens"]),
+                "avg_latency_ms": int(r["avg_latency_ms"]),
+            }
+            for r in rows
+        ]
+
+    def answer_stats(self) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN answered=1 THEN 1 ELSE 0 END) AS answered,
+                       CAST(COALESCE(AVG(latency_ms), 0) AS INTEGER) AS avg_latency_ms
+                FROM answers
+                """
+            ).fetchone()
+            callers = self._conn.execute(
+                "SELECT caller, COUNT(*) AS calls, MAX(ts) AS last_seen "
+                "FROM call_log GROUP BY caller ORDER BY calls DESC LIMIT 15"
+            ).fetchall()
+        total = int(row["total"] or 0)
+        ans = int(row["answered"] or 0)
+        return {
+            "total": total,
+            "answered": ans,
+            "answer_rate": round(ans / total, 3) if total else None,
+            "avg_latency_ms": int(row["avg_latency_ms"] or 0),
+            "callers": [
+                {"caller": str(r["caller"]), "calls": int(r["calls"]), "last_seen": str(r["last_seen"])}
+                for r in callers
+            ],
+        }
+
     def document_exists(self, doc_id: str) -> bool:
         with self._lock:
             row = self._conn.execute("SELECT 1 FROM documents WHERE id=? AND deleted=0", (doc_id,)).fetchone()
@@ -1580,7 +1705,9 @@ class Index:
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            docs = self._conn.execute("SELECT COUNT(*) FROM documents WHERE deleted=0").fetchone()[0]
+            docs = self._conn.execute(
+                "SELECT COUNT(*) FROM documents WHERE deleted=0 AND connector != 'traces'"
+            ).fetchone()[0]
             chunks = self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
             uncons = self._conn.execute(
                 "SELECT COUNT(*) FROM chunks WHERE consolidated=0 AND distill_mode != 'skip'"

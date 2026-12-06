@@ -1,0 +1,1154 @@
+(() => {
+  "use strict";
+
+  const state = {
+    authMode: "none",
+    caller: null,
+    subjects: [],
+    activeTab: "search",
+    activeSubtab: "changes",
+    docSubject: "",
+    docsCache: [],
+    unitsCache: [],
+    inboxData: null,
+    factoryData: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.add("hidden"), 3200);
+  }
+
+  async function apiFetch(url, opts = {}) {
+    const { headers: optHeaders = {}, ...rest } = opts;
+    const headers = { ...optHeaders };
+    if (rest.body !== undefined && !("Content-Type" in headers)) {
+      headers["Content-Type"] = "application/json";
+    }
+    const res = await fetch(url, {
+      credentials: "same-origin",
+      ...rest,
+      headers,
+    });
+    if (res.status === 401) {
+      if (state.authMode === "api_keys") {
+        $("auth-gate").classList.remove("hidden");
+      }
+      throw new Error("Authentication required");
+    }
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = { detail: text };
+    }
+    if (!res.ok) {
+      throw new Error((data && data.detail) || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function isReviewer() {
+    return state.caller && (state.caller.role === "reviewer" || state.caller.role === "admin");
+  }
+
+  function isAdmin() {
+    return state.caller && state.caller.role === "admin";
+  }
+
+  function renderSafeMarkdown(raw) {
+    const safe = esc(raw || "");
+    const codeBlocks = [];
+    const withPlaceholders = safe.replace(/```([\s\S]*?)```/g, (_m, inner) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre class="code-box">${inner}</pre>`);
+      return `\u0000CODEBLOCK${idx}\u0000`;
+    });
+    const formatted = withPlaceholders
+      .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/^### (.+)$/gm, "<h4>$1</h4>")
+      .replace(/^## (.+)$/gm, "<h3>$1</h3>")
+      .replace(/^# (.+)$/gm, "<h2>$1</h2>");
+    return formatted.replace(/\u0000CODEBLOCK(\d+)\u0000/g, (_m, i) => codeBlocks[Number(i)] || "");
+  }
+
+  function badgeHtml(label, cls = "") {
+    return `<span class="badge ${cls}">${esc(label)}</span>`;
+  }
+
+  /* ---- Bootstrap & Auth ---- */
+
+  async function init() {
+    wireEvents();
+    try {
+      const info = await apiFetch("/api/auth/info");
+      state.authMode = info.auth_mode || "none";
+      $("app-title").textContent = info.name || "Alexandria";
+      $("auth-title").textContent = info.name || "Alexandria";
+      document.title = info.name || "Alexandria";
+    } catch {
+      // ignore
+    }
+
+    try {
+      state.caller = await apiFetch("/api/auth/me");
+      onSignedIn();
+    } catch {
+      if (state.authMode === "api_keys") {
+        $("auth-gate").classList.remove("hidden");
+      } else {
+        showToast("Unable to connect to Alexandria API");
+      }
+    }
+  }
+
+  function onSignedIn() {
+    $("auth-gate").classList.add("hidden");
+    const c = state.caller;
+    $("caller-pill").textContent = `${c.name} (${c.role})`;
+    $("logout-btn").classList.toggle("hidden", state.authMode !== "api_keys");
+    document.querySelectorAll(".reviewer-only").forEach((el) => {
+      el.classList.toggle("hidden", !isReviewer());
+    });
+    document.querySelectorAll(".admin-only").forEach((el) => {
+      el.classList.toggle("hidden", !isAdmin());
+    });
+    if (!isReviewer() && state.activeTab === "inbox") {
+      switchTab("search");
+    } else {
+      switchTab(state.activeTab);
+    }
+    loadSubjects();
+    if (isReviewer()) {
+      loadInboxBadge();
+    }
+  }
+
+  async function loadSubjects() {
+    try {
+      state.subjects = await apiFetch("/api/subjects");
+      const opts = ['<option value="">All subjects</option>'].concat(
+        state.subjects.map((s) => `<option value="${esc(s.subject)}">${esc(s.subject)} (${s.documents}d / ${s.units}u)</option>`)
+      );
+      ["facet-subject", "ku-subject", "graph-subject"].forEach((id) => {
+        const el = $(id);
+        if (el) el.innerHTML = opts.join("");
+      });
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  async function loadInboxBadge() {
+    try {
+      const data = await apiFetch("/api/inbox");
+      state.inboxData = data;
+      const count = (data.pending_changes || []).length + (data.flags || []).length;
+      const badge = $("inbox-badge");
+      badge.textContent = String(count);
+      badge.classList.toggle("hidden", count === 0);
+    } catch {
+      // ignore
+    }
+  }
+
+  /* ---- Navigation ---- */
+
+  function switchTab(name) {
+    state.activeTab = name;
+    document.querySelectorAll(".nav-tab").forEach((b) => {
+      const active = b.dataset.tab === name;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll(".tab-panel").forEach((p) => {
+      p.classList.toggle("hidden", p.id !== `tab-${name}`);
+    });
+    if (name === "inbox") loadInbox();
+    if (name === "documents") loadDocuments();
+    if (name === "knowledge") loadKnowledge();
+    if (name === "factory") loadGraphAndFactory();
+  }
+
+  function switchSubtab(name) {
+    state.activeSubtab = name;
+    document.querySelectorAll(".subtab").forEach((b) => b.classList.toggle("active", b.dataset.subtab === name));
+    document.querySelectorAll(".subtab-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `inbox-${name}`));
+  }
+
+  /* ---- Tab 1: Ask & Search ---- */
+
+  async function runSearch() {
+    const q = $("search-input").value.trim();
+    if (!q) return;
+    $("ask-card").classList.add("hidden");
+    $("search-status").textContent = "Searching…";
+    const params = new URLSearchParams({
+      q,
+      k: "15",
+      layer: $("facet-layer").value,
+      include_history: $("facet-history").checked ? "true" : "false",
+    });
+    if ($("facet-subject").value) params.set("subject", $("facet-subject").value);
+    if ($("facet-bucket").value) params.set("bucket", $("facet-bucket").value);
+
+    try {
+      const hits = await apiFetch(`/api/search?${params}`);
+      $("search-status").textContent = `${hits.length} result${hits.length === 1 ? "" : "s"} for "${q}"`;
+      renderSearchHits(hits);
+    } catch (e) {
+      $("search-status").textContent = `Error: ${e.message}`;
+    }
+  }
+
+  function renderSearchHits(hits) {
+    const box = $("search-results");
+    if (!hits.length) {
+      box.innerHTML = '<div class="card muted">No matching documents or distilled units found.</div>';
+      return;
+    }
+    box.innerHTML = hits
+      .map((h) => {
+        const badges = [];
+        if (h.layer === "unit") {
+          badges.push(badgeHtml(h.kind === "brief" ? "brief" : `unit:${h.kind}`, "badge-accent"));
+        } else {
+          badges.push(badgeHtml(h.bucket || "doc", "badge-teal"));
+        }
+        badges.push(badgeHtml(h.subject));
+        if (h.dirty) badges.push(badgeHtml("dirty", "badge-danger"));
+        if (h.stale) badges.push(badgeHtml("stale", "badge-danger"));
+        if (h.superseded_by) badges.push(badgeHtml("superseded", "badge-danger"));
+        if (h.trust === "external") badges.push(badgeHtml("external"));
+
+        const openKind = h.layer === "unit" ? "unit" : "doc";
+        const openId = h.layer === "unit" ? h.id : h.doc_id || h.id;
+        return `
+          <article class="result-card">
+            <div class="card-header">
+              <div class="badge-row">${badges.join("")}</div>
+              <div class="row-gap">
+                <span class="muted mono small">score ${Number(h.score).toFixed(4)}</span>
+                <button class="btn btn-ghost btn-sm flag-btn" data-kind="${openKind}" data-id="${esc(openId)}" data-title="${esc(h.title)}">Flag</button>
+              </div>
+            </div>
+            <button class="result-title open-item-btn" data-kind="${openKind}" data-id="${esc(openId)}">${esc(h.title)}</button>
+            <div class="muted mono small">${esc(h.uri || h.id)}${h.section ? ` · § ${esc(h.section)}` : ""}</div>
+            ${h.dirty_reason ? `<div class="small" style="color:#ff9c9c;margin-top:4px;">Dirty: ${esc(h.dirty_reason)}</div>` : ""}
+            <p class="snippet">${esc((h.text || "").slice(0, 420))}${(h.text || "").length > 420 ? "…" : ""}</p>
+          </article>
+        `;
+      })
+      .join("");
+  }
+
+  async function runAsk() {
+    const question = $("search-input").value.trim();
+    if (!question) return;
+    const card = $("ask-card");
+    card.classList.remove("hidden");
+    $("ask-meta").textContent = "Thinking…";
+    $("ask-body").innerHTML = '<span class="muted">Gathering cited context and querying model…</span>';
+    $("ask-citations").innerHTML = "";
+    try {
+      const payload = {
+        question,
+        subject: $("facet-subject").value || null,
+        include_history: $("facet-history").checked,
+      };
+      const ans = await apiFetch("/api/ask", { method: "POST", body: JSON.stringify(payload) });
+      const meta = [`${ans.latency_ms}ms`, ans.answered ? "answered" : `abstained (${ans.abstention_reason || "no_context"})`];
+      $("ask-meta").textContent = meta.join(" · ");
+      $("ask-body").innerHTML = renderSafeMarkdown(ans.answer);
+      const cites = ans.citations || [];
+      $("ask-citations").innerHTML = cites.length
+        ? cites
+            .map((c) => {
+              const kind = c.kind === "document" ? "doc" : "unit";
+              const targetId = kind === "doc" ? c.doc_id || c.id : c.id;
+              return `<button class="cite-pill open-item-btn" data-kind="${kind}" data-id="${esc(targetId)}">[${c.n}] ${esc(c.title)}${c.dirty ? " (dirty)" : ""}</button>`;
+            })
+            .join("")
+        : '<span class="muted small">No inline citations returned.</span>';
+    } catch (e) {
+      $("ask-meta").textContent = "error";
+      $("ask-body").innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
+    }
+  }
+
+  /* ---- Tab 2: Inbox ---- */
+
+  async function loadInbox() {
+    if (!isReviewer()) return;
+    try {
+      const inbox = await apiFetch("/api/inbox");
+      state.inboxData = inbox;
+
+      const changes = inbox.pending_changes || [];
+      const flags = inbox.flags || [];
+      const gaps = inbox.gaps || [];
+      const lint = inbox.lint_issues || [];
+      const audit = inbox.auto_applied || [];
+
+      $("cnt-changes").textContent = String(changes.length);
+      $("cnt-signals").textContent = String(flags.length + gaps.length);
+      $("cnt-audit").textContent = String(audit.length);
+      $("cnt-lint").textContent = String(lint.length);
+
+      const badgeCount = changes.length + flags.length;
+      $("inbox-badge").textContent = String(badgeCount);
+      $("inbox-badge").classList.toggle("hidden", badgeCount === 0);
+
+      renderPendingChanges(changes);
+      renderSignals(flags, gaps);
+      renderAudit(audit);
+      renderLint(lint);
+    } catch (e) {
+      showToast(`Inbox load failed: ${e.message}`);
+    }
+  }
+
+  function renderPendingChanges(items) {
+    const box = $("inbox-changes");
+    if (!items.length) {
+      box.innerHTML = '<div class="card muted">Review inbox is clear — no pending changes.</div>';
+      return;
+    }
+    box.innerHTML = items
+      .map((entry) => {
+        const c = entry.change;
+        const u = c.unit || {};
+        const targets = entry.targets || [];
+        const hasTrace = (u.sources || []).some((s) => s.trust === "trace" || s.connector === "traces");
+        const badges = [
+          badgeHtml(c.op, "badge-accent"),
+          badgeHtml(`conf ${(c.confidence || 0).toFixed(2)}`),
+          badgeHtml(u.kind || "unit"),
+          badgeHtml(u.subject || "general"),
+        ];
+        if (c.quarantine) badges.push(badgeHtml("quarantined", "badge-danger"));
+        if (c.shared_ancestry) badges.push(badgeHtml("shared ancestry", "badge-danger"));
+        if (c.depends_on) badges.push(badgeHtml(`depends on ${c.depends_on}`));
+
+        const diffHtml = targets.length
+          ? `<div class="diff-grid">
+              <div class="diff-pane diff-old">${targets
+                .map((t) => `<strong>Current (${esc(t.id)} v${t.version})</strong>\n${esc(t.title)}\n\n${esc(t.body)}`)
+                .join("\n\n---\n\n")}</div>
+              <div class="diff-pane diff-new"><strong>Proposed</strong>\n${esc(u.title || "")}\n\n${esc(u.body || "")}</div>
+            </div>`
+          : `<div class="diff-pane diff-new">${esc(u.body || "")}</div>`;
+
+        const quotesHtml = (u.sources || [])
+          .map(
+            (s) =>
+              `<div class="quote-box"><div class="muted mono small">${esc(s.uri || s.doc_id)}${s.author ? ` · ${esc(s.author)}` : ""}</div>"${esc(s.quote || "(no verbatim quote)")}"</div>`
+          )
+          .join("");
+
+        return `
+          <div class="card" data-change-id="${esc(c.id)}">
+            <div class="card-header">
+              <div class="badge-row">${badges.join("")}</div>
+              <span class="muted mono small">${esc(c.id)}</span>
+            </div>
+            <h3 style="margin-bottom:6px;">${esc(u.title || c.id)}</h3>
+            <p class="muted small" style="margin:0 0 8px;">${esc(c.rationale || "")}</p>
+            ${diffHtml}
+            ${quotesHtml}
+            <details style="margin:8px 0;">
+              <summary class="small muted" style="cursor:pointer;">Edit before approving</summary>
+              <label class="field-label">Title <input class="edit-chg-title" data-orig="${esc(u.title || "")}" value="${esc(u.title || "")}" /></label>
+              <label class="field-label">Body <textarea class="edit-chg-body" data-orig="${esc(u.body || "")}" rows="4">${esc(u.body || "")}</textarea></label>
+              ${hasTrace ? '<label class="facet checkbox-facet"><input type="checkbox" class="edit-chg-redact" /> Redact trace quotes on approval</label>' : ""}
+            </details>
+            <div class="row-gap" style="margin-top:10px;">
+              <button class="btn btn-primary btn-sm approve-chg-btn" data-id="${esc(c.id)}">Approve</button>
+              <button class="btn btn-danger btn-sm reject-chg-btn" data-id="${esc(c.id)}">Reject</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderSignals(flags, gaps) {
+    const box = $("inbox-signals");
+    const all = [
+      ...flags.map((s) => ({ ...s, _label: "FLAG", _cls: "badge-danger" })),
+      ...gaps.map((s) => ({ ...s, _label: "UNANSWERED GAP", _cls: "badge-accent" })),
+    ];
+    if (!all.length) {
+      box.innerHTML = '<div class="card muted">No open flags or unanswered questions.</div>';
+      return;
+    }
+    box.innerHTML = all
+      .map(
+        (s) => `
+        <div class="card">
+          <div class="card-header">
+            <div class="badge-row">${badgeHtml(s._label, s._cls)} <span class="muted mono small">by ${esc(s.reporter)}</span></div>
+            <button class="btn btn-subtle btn-sm dismiss-sig-btn" data-id="${esc(s.id)}">Dismiss</button>
+          </div>
+          <p style="margin:4px 0;">${esc(s.text)}</p>
+          ${s.suggested_update ? `<div class="quote-box"><strong>Suggested update:</strong> ${esc(s.suggested_update)}</div>` : ""}
+        </div>
+      `
+      )
+      .join("");
+  }
+
+  function renderAudit(items) {
+    const box = $("inbox-audit");
+    if (!items.length) {
+      box.innerHTML = '<div class="card muted">No recently auto-applied units yet.</div>';
+      return;
+    }
+    box.innerHTML = items
+      .map((c) => {
+        const u = c.unit || {};
+        return `
+          <div class="card">
+            <div class="card-header">
+              <div class="badge-row">${badgeHtml(c.op, "badge-ok")} ${badgeHtml(u.kind || "unit")} ${badgeHtml(u.subject || "general")}</div>
+              <div class="row-gap">
+                ${u.id ? `<button class="btn btn-subtle btn-sm open-item-btn" data-kind="unit" data-id="${esc(u.id)}">Inspect</button>` : ""}
+                ${u.id ? `<button class="btn btn-danger btn-sm retire-unit-btn" data-id="${esc(u.id)}">Retire</button>` : ""}
+              </div>
+            </div>
+            <strong>${esc(u.title || c.id)}</strong>
+            <p class="muted small" style="margin:4px 0 0;">${esc((u.body || "").slice(0, 260))}</p>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function renderLint(issues) {
+    const box = $("inbox-lint");
+    if (!issues.length) {
+      box.innerHTML = '<div class="card muted">Vault health is spotless — zero upkeep issues.</div>';
+      return;
+    }
+    const counts = {};
+    issues.forEach((i) => {
+      counts[i.check] = (counts[i.check] || 0) + 1;
+    });
+    const summary = Object.entries(counts)
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => badgeHtml(`${k}: ${v}`, "badge-accent"))
+      .join(" ");
+    const rows = issues
+      .slice(0, 150)
+      .map(
+        (i) => `<tr><td class="mono">${esc(i.check)}</td><td>${esc(i.subject)}</td><td class="mono">${esc(i.path)}</td><td>${esc(i.message)}</td></tr>`
+      )
+      .join("");
+    box.innerHTML = `
+      <div class="card">
+        <div class="badge-row" style="margin-bottom:10px;">${summary}</div>
+        <table class="data-table">
+          <thead><tr><th>Check</th><th>Subject</th><th>Path</th><th>Detail</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+        ${issues.length > 150 ? `<p class="muted small">Showing first 150 of ${issues.length} upkeep items.</p>` : ""}
+      </div>
+    `;
+  }
+
+  /* ---- Tab 3: Documents ---- */
+
+  async function loadDocuments() {
+    const sList = $("subject-list");
+    sList.innerHTML =
+      `<button class="subject-item ${state.docSubject === "" ? "active" : ""}" data-subj=""><span>All subjects</span><span class="mono small muted">${state.subjects.reduce((a, s) => a + s.documents, 0)}</span></button>` +
+      state.subjects
+        .map(
+          (s) =>
+            `<button class="subject-item ${state.docSubject === s.subject ? "active" : ""}" data-subj="${esc(s.subject)}"><span>${esc(s.subject)}</span><span class="mono small muted">${s.documents}d · ${s.units}u</span></button>`
+        )
+        .join("");
+
+    const q = state.docSubject ? `?subject=${encodeURIComponent(state.docSubject)}` : "";
+    try {
+      state.docsCache = await apiFetch(`/api/documents${q}`);
+      renderDocList();
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  function renderDocList() {
+    const term = $("doc-filter").value.trim().toLowerCase();
+    const filtered = state.docsCache.filter(
+      (d) => !term || d.title.toLowerCase().includes(term) || d.uri.toLowerCase().includes(term)
+    );
+    const box = $("doc-list");
+    if (!filtered.length) {
+      box.innerHTML = '<div class="card muted">No documents match this filter.</div>';
+      return;
+    }
+    box.innerHTML = filtered
+      .slice(0, 180)
+      .map((d) => {
+        const badges = [badgeHtml(d.bucket, "badge-teal"), badgeHtml(d.subject)];
+        if (d.status === "superseded" || d.superseded_by) badges.push(badgeHtml("superseded", "badge-danger"));
+        return `
+          <div class="item-tile open-item-btn" data-kind="doc" data-id="${esc(d.id)}">
+            <div class="badge-row">${badges.join("")}</div>
+            <strong>${esc(d.title)}</strong>
+            <div class="muted mono small">${esc(d.uri)}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  /* ---- Tab 4: Knowledge (Distilled Units & Briefs) ---- */
+
+  async function loadKnowledge() {
+    const params = new URLSearchParams();
+    if ($("ku-kind").value) params.set("kind", $("ku-kind").value);
+    if ($("ku-subject").value) params.set("subject", $("ku-subject").value);
+    try {
+      state.unitsCache = await apiFetch(`/api/units?${params}`);
+      renderKnowledgeList();
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  function renderKnowledgeList() {
+    const dirtyOnly = $("ku-dirty-only").checked;
+    const term = $("ku-filter").value.trim().toLowerCase();
+    const list = state.unitsCache.filter((u) => {
+      if (dirtyOnly && !u.dirty) return false;
+      if (term && !`${u.title} ${u.body} ${(u.topics || []).join(" ")}`.toLowerCase().includes(term)) return false;
+      return true;
+    });
+    $("ku-count").textContent = `${list.length} active unit${list.length === 1 ? "" : "s"}`;
+    const box = $("ku-list");
+    if (!list.length) {
+      box.innerHTML = '<div class="card muted">No distilled units yet. Run a sleep cycle to extract knowledge from your vault.</div>';
+      return;
+    }
+    box.innerHTML = list
+      .slice(0, 180)
+      .map((u) => {
+        const badges = [badgeHtml(u.kind, u.kind === "brief" ? "badge-teal" : "badge-accent"), badgeHtml(u.subject)];
+        if (u.dirty) badges.push(badgeHtml("dirty", "badge-danger"));
+        if (u.verified_by) badges.push(badgeHtml("verified", "badge-ok"));
+        return `
+          <div class="item-tile open-item-btn" data-kind="unit" data-id="${esc(u.id)}">
+            <div class="badge-row">${badges.join("")} <span class="muted mono small">v${u.version}</span></div>
+            <strong>${esc(u.title)}</strong>
+            <div class="muted small">${esc((u.body || "").slice(0, 160))}${(u.body || "").length > 160 ? "…" : ""}</div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  /* ---- Tab 5: Graph & Factory ---- */
+
+  async function loadGraphAndFactory() {
+    loadGraph();
+    if (isAdmin()) loadFactory();
+  }
+
+  async function loadGraph() {
+    const subj = $("graph-subject").value;
+    const q = subj ? `?subject=${encodeURIComponent(subj)}&limit=140` : "?limit=140";
+    const canvas = $("graph-canvas");
+    canvas.innerHTML = '<div class="muted small" style="padding:16px;">Rendering graph…</div>';
+    try {
+      const data = await apiFetch(`/api/graph${q}`);
+      renderSvgGraph(canvas, data.nodes || [], data.edges || []);
+    } catch (e) {
+      canvas.innerHTML = `<div class="error-banner" style="margin:12px;">${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderSvgGraph(container, nodes, edges) {
+    if (!nodes.length) {
+      container.innerHTML = '<div class="muted small" style="padding:16px;">No nodes to display yet.</div>';
+      return;
+    }
+    const W = 900;
+    const H = 420;
+    // Deterministic subject-clustered radial layout + lightweight spring relaxation.
+    const subjects = [...new Set(nodes.map((n) => n.subject))].sort();
+    const pos = new Map();
+    nodes.forEach((n, idx) => {
+      const sIdx = Math.max(0, subjects.indexOf(n.subject));
+      const angle = (sIdx / Math.max(1, subjects.length)) * Math.PI * 2 + (idx * 2.39996);
+      const r = 65 + (idx % 7) * 22;
+      pos.set(n.id, {
+        x: W / 2 + Math.cos(angle) * r * 1.45,
+        y: H / 2 + Math.sin(angle) * r * 0.85,
+      });
+    });
+
+    for (let iter = 0; iter < 18; iter++) {
+      edges.forEach((e) => {
+        const a = pos.get(e.source);
+        const b = pos.get(e.target);
+        if (!a || !b) return;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const pull = (dist - 75) * 0.04;
+        a.x += (dx / dist) * pull;
+        a.y += (dy / dist) * pull;
+        b.x -= (dx / dist) * pull;
+        b.y -= (dy / dist) * pull;
+      });
+    }
+    pos.forEach((p) => {
+      p.x = Math.max(24, Math.min(W - 24, p.x));
+      p.y = Math.max(24, Math.min(H - 24, p.y));
+    });
+
+    const linesSvg = edges
+      .map((e) => {
+        const a = pos.get(e.source);
+        const b = pos.get(e.target);
+        if (!a || !b) return "";
+        const stroke = e.type === "depends_on" ? "#e46c6c" : e.type === "cites" ? "#e0a458" : "#3a4558";
+        return `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${stroke}" stroke-opacity="0.55" stroke-width="1.2" />`;
+      })
+      .join("");
+
+    const nodesSvg = nodes
+      .map((n) => {
+        const p = pos.get(n.id);
+        const fill = n.dirty ? "#e46c6c" : n.layer === "brief" ? "#6da4e8" : n.layer === "unit" ? "#e0a458" : "#58b8a8";
+        const r = n.layer === "brief" ? 8 : n.layer === "unit" ? 6.5 : 5;
+        const kind = n.layer === "doc" ? "doc" : "unit";
+        return `<g class="open-item-btn" data-kind="${kind}" data-id="${esc(n.id)}" style="cursor:pointer;">
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#111317" stroke-width="1.5">
+            <title>${esc(`[${n.layer}] ${n.label} (${n.subject})`)}</title>
+          </circle>
+        </g>`;
+      })
+      .join("");
+
+    container.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Knowledge graph">${linesSvg}${nodesSvg}</svg>`;
+  }
+
+  async function loadFactory() {
+    try {
+      const f = await apiFetch("/api/factory");
+      state.factoryData = f;
+      const reg = $("regression-banner");
+      if (f.regression_open) {
+        $("regression-text").textContent = `Regression lock active (opened by ${f.regression_open}): auto-apply paused until cleared.`;
+        reg.classList.remove("hidden");
+      } else {
+        reg.classList.add("hidden");
+      }
+
+      const st = f.stats || {};
+      const ans = f.answers || {};
+      const cards = [
+        ["Documents", st.documents ?? 0],
+        ["Chunks", st.chunks ?? 0],
+        ["Unconsolidated", st.unconsolidated_chunks ?? 0],
+        ["Active Units", st.active_units ?? 0],
+        ["Dirty Units", st.dirty_units ?? 0],
+        ["Pending Review", st.pending_changes ?? 0],
+        ["Open Signals", st.open_signals ?? 0],
+        ["Answer Rate", ans.answer_rate == null ? "—" : `${Math.round(ans.answer_rate * 100)}%`],
+      ];
+      $("factory-stats").innerHTML = cards
+        .map(([lbl, val]) => `<div class="stat-box"><div class="stat-val">${esc(val)}</div><div class="stat-lbl">${esc(lbl)}</div></div>`)
+        .join("");
+
+      const runs = f.sleep_runs || [];
+      $("sleep-runs-table").innerHTML = runs.length
+        ? `<table class="data-table"><thead><tr><th>Run</th><th>Status</th><th>Chunks</th><th>Applied / Pending</th></tr></thead><tbody>${runs
+            .map(
+              (r) =>
+                `<tr><td class="mono">${esc(r.id)}</td><td>${esc(r.status)}</td><td class="mono">${r.stats?.chunks_read ?? 0}</td><td class="mono">${r.stats?.applied ?? 0} / ${r.stats?.pending ?? 0}</td></tr>`
+            )
+            .join("")}</tbody></table>`
+        : '<p class="muted small">No sleep runs recorded yet.</p>';
+
+      const usage = f.llm_usage || [];
+      const callers = (ans.callers || []).map((c) => `${c.caller} (${c.calls})`).join(", ");
+      $("usage-table").innerHTML =
+        (usage.length
+          ? `<table class="data-table"><thead><tr><th>Model</th><th>Purpose</th><th>Calls</th><th>Avg ms</th></tr></thead><tbody>${usage
+              .map(
+                (u) =>
+                  `<tr><td class="mono">${esc(u.model)}</td><td>${esc(u.purpose)}</td><td class="mono">${u.calls}</td><td class="mono">${u.avg_latency_ms}</td></tr>`
+              )
+              .join("")}</tbody></table>`
+          : '<p class="muted small">No LLM usage recorded yet.</p>') +
+        (callers ? `<p class="muted small" style="margin-top:10px;">Active callers: <span class="mono">${esc(callers)}</span></p>` : "");
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  /* ---- Inspector Drawer ---- */
+
+  function closeDrawer() {
+    $("drawer-backdrop").classList.add("hidden");
+  }
+
+  async function openDocumentDrawer(docId) {
+    $("drawer-backdrop").classList.remove("hidden");
+    $("drawer-title").textContent = "Loading document…";
+    $("drawer-subtitle").textContent = docId;
+    $("drawer-badges").innerHTML = "";
+    $("drawer-body").innerHTML = '<p class="muted">Fetching…</p>';
+    try {
+      const doc = await apiFetch(`/api/documents/${encodeURIComponent(docId)}`);
+      const badges = [badgeHtml(doc.bucket, "badge-teal"), badgeHtml(doc.subject)];
+      if (doc.status) badges.push(badgeHtml(doc.status, doc.status === "superseded" ? "badge-danger" : ""));
+      $("drawer-badges").innerHTML = badges.join("");
+      $("drawer-title").textContent = doc.title;
+      $("drawer-subtitle").textContent = `${doc.source} · ${doc.uri} · ${doc.id}`;
+
+      const derived = (doc.distilled_units || [])
+        .map(
+          (u) =>
+            `<button class="cite-pill open-item-btn" data-kind="unit" data-id="${esc(u.id)}">${esc(u.kind)}: ${esc(u.title)}${u.dirty ? " (dirty)" : ""}</button>`
+        )
+        .join("");
+
+      const outbound = ((doc.links && doc.links.outbound) || [])
+        .filter((l) => l.target_doc_id)
+        .map((l) => `<button class="cite-pill open-item-btn" data-kind="doc" data-id="${esc(l.target_doc_id)}">→ ${esc(l.target_raw)}</button>`)
+        .join("");
+      const inbound = ((doc.links && doc.links.inbound) || [])
+        .map((l) => `<button class="cite-pill open-item-btn" data-kind="doc" data-id="${esc(l.source_doc_id)}">← ${esc(l.source_uri)}</button>`)
+        .join("");
+
+      $("drawer-body").innerHTML = `
+        <div class="row-gap" style="margin-bottom:12px;">
+          <button class="btn btn-subtle btn-sm flag-btn" data-kind="doc" data-id="${esc(doc.id)}" data-title="${esc(doc.title)}">Flag Document</button>
+        </div>
+        ${derived ? `<div class="card"><h3>Derived Distilled Units</h3><div class="citation-strip" style="border:none;padding-top:6px;">${derived}</div></div>` : ""}
+        ${outbound || inbound ? `<div class="card"><h3>Wikilinks</h3><div class="citation-strip" style="border:none;padding-top:6px;">${outbound}${inbound}</div></div>` : ""}
+        <div class="card"><div class="prose">${renderSafeMarkdown(doc.text)}</div></div>
+      `;
+    } catch (e) {
+      $("drawer-body").innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function openUnitDrawer(unitId) {
+    $("drawer-backdrop").classList.remove("hidden");
+    $("drawer-title").textContent = "Loading unit…";
+    $("drawer-subtitle").textContent = unitId;
+    $("drawer-badges").innerHTML = "";
+    $("drawer-body").innerHTML = '<p class="muted">Fetching…</p>';
+    try {
+      const [u, history] = await Promise.all([
+        apiFetch(`/api/units/${encodeURIComponent(unitId)}`),
+        apiFetch(`/api/units/${encodeURIComponent(unitId)}/history`).catch(() => []),
+      ]);
+      const badges = [badgeHtml(u.kind, "badge-accent"), badgeHtml(u.subject), badgeHtml(u.status)];
+      if (u.dirty) badges.push(badgeHtml("dirty", "badge-danger"));
+      if (u.verified_by) badges.push(badgeHtml(`verified by ${u.verified_by}`, "badge-ok"));
+      $("drawer-badges").innerHTML = badges.join("");
+      $("drawer-title").textContent = u.title;
+      $("drawer-subtitle").textContent = `${u.id} · v${u.version} · conf ${(u.confidence || 0).toFixed(2)} · by ${u.generated_by || "curator"}`;
+
+      const sourcesHtml = (u.sources || [])
+        .map((s) => {
+          const docId = s.doc_id || "";
+          const isUnitRef = docId.startsWith("unit:");
+          const isSignalRef = docId.startsWith("signal:");
+          const isTraceRef = s.trust === "trace" || s.connector === "traces";
+          let labelHtml;
+          if (isTraceRef) {
+            labelHtml = `<span class="badge">trace (raw hidden): ${esc(s.title || s.uri || docId)}</span>`;
+          } else if (isSignalRef || !docId) {
+            labelHtml = `<span class="badge">signal: ${esc(s.title || s.uri || docId || "flag")}</span>`;
+          } else {
+            const targetKind = isUnitRef ? "unit" : "doc";
+            const targetId = isUnitRef ? docId.slice(5) : docId;
+            labelHtml = `<button class="cite-pill open-item-btn" data-kind="${targetKind}" data-id="${esc(targetId)}">${esc(s.title || s.uri || docId)}</button>`;
+          }
+          return `<div class="quote-box">
+            <div class="row-gap">
+              ${labelHtml}
+              <span class="muted mono small">${esc(s.trust || "")}</span>
+            </div>
+            ${s.quote ? `<div style="margin-top:6px;">"${esc(s.quote)}"</div>` : ""}
+          </div>`;
+        })
+        .join("");
+
+      const depsHtml = (u.depends_on || []).length
+        ? `<div class="card"><h3>Premise Dependencies</h3><div class="citation-strip" style="border:none;padding-top:6px;">${u.depends_on
+            .map((d) => `<button class="cite-pill open-item-btn" data-kind="unit" data-id="${esc(d)}">${esc(d)}</button>`)
+            .join("")}</div></div>`
+        : "";
+
+      const histHtml = history.length
+        ? `<div class="card"><h3>Git Audit History</h3><table class="data-table"><tbody>${history
+            .map((h) => `<tr><td class="mono">${esc(h.commit)}</td><td class="mono">${esc(h.date)}</td><td>${esc(h.message)}</td></tr>`)
+            .join("")}</tbody></table></div>`
+        : "";
+
+      const reviewerControls = isReviewer() && u.status === "active"
+        ? `<div class="row-gap" style="margin-bottom:12px;">
+            <button class="btn btn-primary btn-sm verify-unit-btn" data-id="${esc(u.id)}">Still True (Verify)</button>
+            <button class="btn btn-danger btn-sm retire-unit-btn" data-id="${esc(u.id)}">Retire</button>
+            <button class="btn btn-subtle btn-sm flag-btn" data-kind="unit" data-id="${esc(u.id)}" data-title="${esc(u.title)}">Flag</button>
+          </div>
+          <details class="card">
+            <summary class="small" style="cursor:pointer;">Edit distilled unit</summary>
+            <form id="edit-unit-form" data-id="${esc(u.id)}">
+              <label class="field-label">Title <input id="edit-u-title" value="${esc(u.title)}" /></label>
+              <label class="field-label">Body <textarea id="edit-u-body" rows="5">${esc(u.body)}</textarea></label>
+              <label class="field-label">Commit note (optional) <input id="edit-u-note" placeholder="Why updated…" /></label>
+              <button type="submit" class="btn btn-accent btn-sm">Save Edit</button>
+            </form>
+          </details>`
+        : `<div class="row-gap" style="margin-bottom:12px;">
+            <button class="btn btn-subtle btn-sm flag-btn" data-kind="unit" data-id="${esc(u.id)}" data-title="${esc(u.title)}">Flag</button>
+          </div>`;
+
+      $("drawer-body").innerHTML = `
+        ${u.dirty_reason ? `<div class="error-banner">Dirty: ${esc(u.dirty_reason)}</div>` : ""}
+        ${reviewerControls}
+        <div class="card"><div class="prose">${renderSafeMarkdown(u.body)}</div></div>
+        ${depsHtml}
+        <div class="card"><h3>Verified Sources</h3>${sourcesHtml || '<p class="muted small">No source refs.</p>'}</div>
+        ${histHtml}
+      `;
+    } catch (e) {
+      $("drawer-body").innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
+    }
+  }
+
+  /* ---- Event Wiring ---- */
+
+  function wireEvents() {
+    document.querySelectorAll(".nav-tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+    document.querySelectorAll(".subtab").forEach((b) => b.addEventListener("click", () => switchSubtab(b.dataset.subtab)));
+
+    $("login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("login-error").classList.add("hidden");
+      try {
+        state.caller = await apiFetch("/api/auth/login", {
+          method: "POST",
+          body: JSON.stringify({ key: $("api-key-input").value }),
+        });
+        $("api-key-input").value = "";
+        onSignedIn();
+      } catch (err) {
+        $("login-error").textContent = err.message;
+        $("login-error").classList.remove("hidden");
+      }
+    });
+
+    $("logout-btn").addEventListener("click", async () => {
+      await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+      state.caller = null;
+      state.docsCache = [];
+      state.unitsCache = [];
+      state.inboxData = null;
+      state.factoryData = null;
+      closeDrawer();
+      $("drop-modal").classList.add("hidden");
+      $("flag-modal").classList.add("hidden");
+      ["search-results", "inbox-changes", "inbox-signals", "inbox-audit", "inbox-lint", "doc-list", "ku-list", "factory-stats", "sleep-runs-table", "usage-table", "graph-canvas"].forEach((id) => {
+        const el = $(id);
+        if (el) el.innerHTML = "";
+      });
+      $("ask-card").classList.add("hidden");
+      $("bisect-output").classList.add("hidden");
+      $("bisect-output").textContent = "";
+      document.querySelectorAll(".reviewer-only, .admin-only").forEach((el) => el.classList.add("hidden"));
+      switchTab("search");
+      $("auth-gate").classList.remove("hidden");
+    });
+
+    $("search-form").addEventListener("submit", (e) => {
+      e.preventDefault();
+      runSearch();
+    });
+    $("ask-btn").addEventListener("click", runAsk);
+
+    $("doc-filter").addEventListener("input", renderDocList);
+    $("ku-kind").addEventListener("change", loadKnowledge);
+    $("ku-subject").addEventListener("change", loadKnowledge);
+    $("ku-dirty-only").addEventListener("change", renderKnowledgeList);
+    $("ku-filter").addEventListener("input", renderKnowledgeList);
+    $("refresh-inbox-btn").addEventListener("click", loadInbox);
+    $("graph-subject").addEventListener("change", loadGraph);
+    $("reload-graph-btn").addEventListener("click", loadGraph);
+
+    $("close-drawer-btn").addEventListener("click", closeDrawer);
+    $("drawer-backdrop").addEventListener("click", (e) => {
+      if (e.target === $("drawer-backdrop")) closeDrawer();
+    });
+
+    // Drop modal
+    const closeDrop = () => $("drop-modal").classList.add("hidden");
+    $("open-drop-btn").addEventListener("click", () => {
+      $("drop-feedback").textContent = "";
+      $("drop-modal").classList.remove("hidden");
+    });
+    $("close-drop-btn").addEventListener("click", closeDrop);
+    $("cancel-drop-btn").addEventListener("click", closeDrop);
+    $("drop-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const res = await apiFetch("/api/drops", {
+          method: "POST",
+          body: JSON.stringify({
+            title: $("drop-input-title").value.trim() || null,
+            subject: $("drop-input-subject").value.trim() || "general",
+            source_url: $("drop-input-url").value.trim() || null,
+            text: $("drop-input-text").value,
+          }),
+        });
+        $("drop-input-title").value = "";
+        $("drop-input-url").value = "";
+        $("drop-input-text").value = "";
+        closeDrop();
+        showToast(`Drop saved (${res.status}): ${res.doc_id}`);
+        loadSubjects();
+      } catch (err) {
+        $("drop-feedback").textContent = err.message;
+      }
+    });
+
+    // Flag modal
+    const closeFlag = () => $("flag-modal").classList.add("hidden");
+    $("close-flag-btn").addEventListener("click", closeFlag);
+    $("cancel-flag-btn").addEventListener("click", closeFlag);
+    $("flag-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await apiFetch("/api/flags", {
+          method: "POST",
+          body: JSON.stringify({
+            text: $("flag-text").value,
+            suggested_update: $("flag-suggestion").value.trim() || null,
+            unit_id: $("flag-unit-id").value || null,
+            doc_id: $("flag-doc-id").value || null,
+          }),
+        });
+        $("flag-text").value = "";
+        $("flag-suggestion").value = "";
+        closeFlag();
+        showToast("Flag submitted for human review");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    // Factory actions
+    $("run-wake-btn").addEventListener("click", async () => {
+      $("factory-op-output").textContent = "Running wake ingest…";
+      try {
+        const rep = await apiFetch("/api/ingest", { method: "POST" });
+        $("factory-op-output").textContent = `Wake done: +${rep.docs_added} added, ~${rep.docs_updated} updated, =${rep.docs_unchanged} unchanged, -${rep.docs_deleted} deleted`;
+        loadSubjects();
+        loadFactory();
+      } catch (err) {
+        $("factory-op-output").textContent = `Wake error: ${err.message}`;
+      }
+    });
+
+    $("run-sleep-btn").addEventListener("click", async () => {
+      $("factory-op-output").textContent = "Running sleep curation cycle…";
+      try {
+        const rep = await apiFetch("/api/sleep", { method: "POST" });
+        $("factory-op-output").textContent = `Sleep ${rep.run_id}: ${rep.chunks_read} chunks -> ${rep.applied} applied, ${rep.pending} pending review`;
+        loadInboxBadge();
+        loadFactory();
+      } catch (err) {
+        $("factory-op-output").textContent = `Sleep error: ${err.message}`;
+      }
+    });
+
+    $("clear-regression-btn").addEventListener("click", async () => {
+      try {
+        await apiFetch("/api/regression/clear", { method: "POST" });
+        showToast("Regression lock cleared");
+        loadFactory();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("bisect-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const out = $("bisect-output");
+      out.classList.remove("hidden");
+      out.textContent = "Running bisect…";
+      try {
+        const params = new URLSearchParams({
+          q: $("bisect-query").value.trim(),
+          target: $("bisect-target").value.trim(),
+        });
+        const rep = await apiFetch(`/api/bisect?${params}`);
+        out.textContent = JSON.stringify(rep, null, 2);
+      } catch (err) {
+        out.textContent = `Error: ${err.message}`;
+      }
+    });
+
+    // Delegated clicks for dynamically rendered cards, subjects, drawer buttons, review actions
+    document.body.addEventListener("click", async (e) => {
+      const target = e.target.closest("button, .open-item-btn, .subject-item");
+      if (!target) return;
+
+      if (target.classList.contains("subject-item")) {
+        state.docSubject = target.dataset.subj || "";
+        loadDocuments();
+        return;
+      }
+
+      if (target.classList.contains("flag-btn")) {
+        e.stopPropagation();
+        const kind = target.dataset.kind;
+        $("flag-unit-id").value = kind === "unit" ? target.dataset.id : "";
+        $("flag-doc-id").value = kind === "doc" ? target.dataset.id : "";
+        $("flag-target-label").textContent = `Target: ${target.dataset.title || target.dataset.id} (${target.dataset.id})`;
+        $("flag-modal").classList.remove("hidden");
+        return;
+      }
+
+      if (target.classList.contains("open-item-btn")) {
+        const kind = target.dataset.kind;
+        const id = target.dataset.id;
+        if (kind === "unit") openUnitDrawer(id);
+        else openDocumentDrawer(id);
+        return;
+      }
+
+      if (target.classList.contains("approve-chg-btn")) {
+        const id = target.dataset.id;
+        const card = target.closest("[data-change-id]");
+        const titleEl = card?.querySelector(".edit-chg-title");
+        const bodyEl = card?.querySelector(".edit-chg-body");
+        const redactEl = card?.querySelector(".edit-chg-redact");
+        const newTitle = titleEl && titleEl.value !== titleEl.dataset.orig ? titleEl.value : null;
+        const newBody = bodyEl && bodyEl.value !== bodyEl.dataset.orig ? bodyEl.value : null;
+        try {
+          await apiFetch(`/api/changes/${encodeURIComponent(id)}/approve`, {
+            method: "POST",
+            body: JSON.stringify({
+              title: newTitle,
+              body: newBody,
+              redact_trace_quotes: Boolean(redactEl && redactEl.checked),
+            }),
+          });
+          showToast(`Approved ${id}`);
+          loadInbox();
+          loadSubjects();
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
+      if (target.classList.contains("reject-chg-btn")) {
+        const id = target.dataset.id;
+        try {
+          await apiFetch(`/api/changes/${encodeURIComponent(id)}/reject`, {
+            method: "POST",
+            body: JSON.stringify({ note: "Rejected via Web UI" }),
+          });
+          showToast(`Rejected ${id}`);
+          loadInbox();
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
+      if (target.classList.contains("dismiss-sig-btn")) {
+        const id = target.dataset.id;
+        try {
+          await apiFetch(`/api/signals/${encodeURIComponent(id)}/dismiss`, { method: "POST" });
+          showToast(`Dismissed ${id}`);
+          loadInbox();
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
+      if (target.classList.contains("verify-unit-btn")) {
+        const id = target.dataset.id;
+        try {
+          await apiFetch(`/api/units/${encodeURIComponent(id)}/verify`, { method: "POST" });
+          showToast(`Verified ${id}`);
+          openUnitDrawer(id);
+          if (state.activeTab === "knowledge") loadKnowledge();
+        } catch (err) {
+          showToast(err.message);
+        }
+        return;
+      }
+
+      if (target.classList.contains("retire-unit-btn")) {
+        const id = target.dataset.id;
+        try {
+          await apiFetch(`/api/units/${encodeURIComponent(id)}/retire`, {
+            method: "POST",
+            body: JSON.stringify({ note: "Retired via Web UI" }),
+          });
+          showToast(`Retired ${id}`);
+          closeDrawer();
+          if (state.activeTab === "inbox") loadInbox();
+          if (state.activeTab === "knowledge") loadKnowledge();
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    });
+
+    document.body.addEventListener("submit", async (e) => {
+      if (e.target && e.target.id === "edit-unit-form") {
+        e.preventDefault();
+        const id = e.target.dataset.id;
+        try {
+          await apiFetch(`/api/units/${encodeURIComponent(id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({
+              title: $("edit-u-title").value,
+              body: $("edit-u-body").value,
+              note: $("edit-u-note").value.trim() || null,
+            }),
+          });
+          showToast(`Updated ${id}`);
+          openUnitDrawer(id);
+          if (state.activeTab === "knowledge") loadKnowledge();
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    });
+  }
+
+  init();
+})();

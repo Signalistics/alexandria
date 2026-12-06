@@ -39,6 +39,9 @@ alexandria = "alexandria.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"alexandria.serve" = ["static/*", "static/**/*"]
+
 [tool.ruff]
 line-length = 120
 target-version = "py311"

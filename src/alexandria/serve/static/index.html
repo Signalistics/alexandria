@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Alexandria</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div id="auth-gate" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="modal-card auth-card">
+      <h1 id="auth-title" class="brand-heading">Alexandria</h1>
+      <p class="muted">Enter your API key to access this knowledge base.</p>
+      <form id="login-form">
+        <label class="field-label" for="api-key-input">API Key</label>
+        <input id="api-key-input" type="password" placeholder="ax_..." autocomplete="current-password" required />
+        <div id="login-error" class="error-banner hidden"></div>
+        <button type="submit" class="btn btn-primary full-width">Sign in</button>
+      </form>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="brand-mark" aria-hidden="true">◈</span>
+      <span id="app-title" class="brand-title">Alexandria</span>
+      <nav class="nav-tabs" role="tablist" aria-label="Primary sections">
+        <button class="nav-tab active" data-tab="search" role="tab" aria-selected="true">Ask &amp; Search</button>
+        <button class="nav-tab reviewer-only hidden" data-tab="inbox" role="tab" aria-selected="false">
+          Inbox <span id="inbox-badge" class="badge badge-accent hidden">0</span>
+        </button>
+        <button class="nav-tab" data-tab="documents" role="tab" aria-selected="false">Documents</button>
+        <button class="nav-tab" data-tab="knowledge" role="tab" aria-selected="false">Knowledge</button>
+        <button class="nav-tab" data-tab="factory" role="tab" aria-selected="false">Graph &amp; Factory</button>
+      </nav>
+    </div>
+    <div class="topbar-right">
+      <button id="open-drop-btn" class="btn btn-subtle btn-sm">+ Drop Note</button>
+      <span id="caller-pill" class="caller-pill muted"></span>
+      <button id="logout-btn" class="btn btn-ghost btn-sm hidden">Sign out</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- TAB 1: ASK & SEARCH -->
+    <section id="tab-search" class="tab-panel active">
+      <div class="hero-search">
+        <form id="search-form" class="search-bar">
+          <input id="search-input" type="search" placeholder="Search your library or ask a question…" autocomplete="off" />
+          <button type="submit" class="btn btn-primary" data-mode="search">Search</button>
+          <button type="button" id="ask-btn" class="btn btn-accent">Ask AI</button>
+        </form>
+        <div class="facet-row">
+          <label class="facet">Layer
+            <select id="facet-layer">
+              <option value="all">All layers</option>
+              <option value="docs">Canonical docs</option>
+              <option value="units">Distilled units</option>
+              <option value="briefs">Topic briefs</option>
+            </select>
+          </label>
+          <label class="facet">Subject
+            <select id="facet-subject">
+              <option value="">All subjects</option>
+            </select>
+          </label>
+          <label class="facet">Bucket
+            <select id="facet-bucket">
+              <option value="">All buckets</option>
+              <option value="reference">reference</option>
+              <option value="records">records</option>
+              <option value="plans">plans</option>
+              <option value="library">library</option>
+              <option value="inbox">inbox</option>
+            </select>
+          </label>
+          <label class="facet checkbox-facet">
+            <input type="checkbox" id="facet-history" /> Include history
+          </label>
+        </div>
+      </div>
+
+      <div id="ask-card" class="card answer-card hidden">
+        <div class="card-header">
+          <span class="badge badge-accent">Cited Answer</span>
+          <span id="ask-meta" class="muted mono small"></span>
+        </div>
+        <div id="ask-body" class="prose"></div>
+        <div id="ask-citations" class="citation-strip"></div>
+      </div>
+
+      <div id="search-status" class="status-line muted"></div>
+      <div id="search-results" class="result-list"></div>
+    </section>
+
+    <!-- TAB 2: INBOX (REVIEWER/ADMIN) -->
+    <section id="tab-inbox" class="tab-panel reviewer-only hidden">
+      <div class="subtab-bar">
+        <button class="subtab active" data-subtab="changes">Pending Changes <span id="cnt-changes" class="pill-count">0</span></button>
+        <button class="subtab" data-subtab="signals">Flags &amp; Gaps <span id="cnt-signals" class="pill-count">0</span></button>
+        <button class="subtab" data-subtab="audit">Auto-Applied Audit <span id="cnt-audit" class="pill-count">0</span></button>
+        <button class="subtab" data-subtab="lint">Vault Health <span id="cnt-lint" class="pill-count">0</span></button>
+        <div class="spacer"></div>
+        <button id="refresh-inbox-btn" class="btn btn-subtle btn-sm">Refresh</button>
+      </div>
+
+      <div id="inbox-changes" class="subtab-panel active"></div>
+      <div id="inbox-signals" class="subtab-panel hidden"></div>
+      <div id="inbox-audit" class="subtab-panel hidden"></div>
+      <div id="inbox-lint" class="subtab-panel hidden"></div>
+    </section>
+
+    <!-- TAB 3: DOCUMENTS -->
+    <section id="tab-documents" class="tab-panel hidden">
+      <div class="split-layout">
+        <aside class="sidebar card">
+          <div class="sidebar-head">
+            <h2>Subjects</h2>
+            <input id="doc-filter" type="search" placeholder="Filter titles or paths…" />
+          </div>
+          <div id="subject-list" class="subject-list"></div>
+        </aside>
+        <div class="main-col">
+          <div id="doc-list" class="card-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: KNOWLEDGE (DISTILLED UNITS & BRIEFS) -->
+    <section id="tab-knowledge" class="tab-panel hidden">
+      <div class="toolbar">
+        <select id="ku-kind">
+          <option value="">All kinds</option>
+          <option value="brief">brief</option>
+          <option value="fact">fact</option>
+          <option value="lesson">lesson</option>
+          <option value="decision">decision</option>
+          <option value="procedure">procedure</option>
+          <option value="glossary">glossary</option>
+        </select>
+        <select id="ku-subject">
+          <option value="">All subjects</option>
+        </select>
+        <label class="facet checkbox-facet">
+          <input type="checkbox" id="ku-dirty-only" /> Dirty only
+        </label>
+        <input id="ku-filter" type="search" placeholder="Filter distilled units…" />
+        <div class="spacer"></div>
+        <span id="ku-count" class="muted small mono"></span>
+      </div>
+      <div id="ku-list" class="card-grid"></div>
+    </section>
+
+    <!-- TAB 5: GRAPH & FACTORY -->
+    <section id="tab-factory" class="tab-panel hidden">
+      <div class="card graph-card">
+        <div class="card-header">
+          <div>
+            <h2>Knowledge Link Graph</h2>
+            <span class="muted small">Click any node to inspect its document or distilled unit.</span>
+          </div>
+          <div class="row-gap">
+            <select id="graph-subject">
+              <option value="">All subjects</option>
+            </select>
+            <button id="reload-graph-btn" class="btn btn-subtle btn-sm">Reload Graph</button>
+          </div>
+        </div>
+        <div class="graph-legend">
+          <span><i class="dot dot-doc"></i> Canonical Doc</span>
+          <span><i class="dot dot-unit"></i> Distilled Unit</span>
+          <span><i class="dot dot-brief"></i> Topic Brief</span>
+          <span><i class="dot dot-dirty"></i> Dirty Unit</span>
+        </div>
+        <div id="graph-canvas" class="graph-canvas"></div>
+      </div>
+
+      <div id="factory-section" class="admin-only hidden">
+        <div id="regression-banner" class="error-banner hidden">
+          <span id="regression-text"></span>
+          <button id="clear-regression-btn" class="btn btn-sm btn-subtle">Clear Lock</button>
+        </div>
+
+        <div class="factory-actions">
+          <h2>Factory Operations</h2>
+          <div class="row-gap">
+            <button id="run-wake-btn" class="btn btn-subtle">Run Wake Ingest</button>
+            <button id="run-sleep-btn" class="btn btn-accent">Run Sleep Cycle</button>
+          </div>
+        </div>
+        <div id="factory-op-output" class="muted mono small"></div>
+
+        <div id="factory-stats" class="stat-grid"></div>
+
+        <div class="two-col">
+          <div class="card">
+            <h3>Recent Sleep Runs</h3>
+            <div id="sleep-runs-table"></div>
+          </div>
+          <div class="card">
+            <h3>Model Usage &amp; Connected Agents</h3>
+            <div id="usage-table"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Retrieval Debugger (Bisect)</h3>
+          <form id="bisect-form" class="row-gap wrap">
+            <input id="bisect-query" type="text" placeholder="Search query…" required />
+            <input id="bisect-target" type="text" placeholder="Target doc_id, unit_id, or URI…" required />
+            <button type="submit" class="btn btn-subtle">Diagnose</button>
+          </form>
+          <pre id="bisect-output" class="code-box hidden"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- SLIDE-OVER INSPECTOR DRAWER -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <div class="drawer-header">
+        <div>
+          <div id="drawer-badges" class="badge-row"></div>
+          <h2 id="drawer-title"></h2>
+          <div id="drawer-subtitle" class="muted mono small"></div>
+        </div>
+        <button id="close-drawer-btn" class="btn btn-ghost" aria-label="Close">✕</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- QUICK DROP MODAL -->
+  <div id="drop-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="drop-title">
+    <div class="modal-card">
+      <div class="card-header">
+        <h2 id="drop-title">Drop Note into Alexandria</h2>
+        <button id="close-drop-btn" class="btn btn-ghost">✕</button>
+      </div>
+      <p class="muted small">Captured externally (`trust: external`, queued for review on sleep). Never modifies your vault.</p>
+      <form id="drop-form">
+        <label class="field-label">Title <input id="drop-input-title" type="text" placeholder="Short title" /></label>
+        <div class="two-col">
+          <label class="field-label">Subject <input id="drop-input-subject" type="text" value="general" /></label>
+          <label class="field-label">Source URL (optional) <input id="drop-input-url" type="url" placeholder="https://..." /></label>
+        </div>
+        <label class="field-label">Content <textarea id="drop-input-text" rows="6" placeholder="Paste article excerpt, notes, or decision…" required></textarea></label>
+        <div id="drop-feedback" class="muted small"></div>
+        <div class="modal-actions">
+          <button type="button" id="cancel-drop-btn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Drop</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- FLAG MODAL -->
+  <div id="flag-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="flag-title">
+    <div class="modal-card">
+      <div class="card-header">
+        <h2 id="flag-title">Flag Knowledge</h2>
+        <button id="close-flag-btn" class="btn btn-ghost">✕</button>
+      </div>
+      <form id="flag-form">
+        <div id="flag-target-label" class="muted mono small"></div>
+        <input type="hidden" id="flag-unit-id" />
+        <input type="hidden" id="flag-doc-id" />
+        <label class="field-label">What is outdated, wrong, or missing?
+          <textarea id="flag-text" rows="3" required></textarea>
+        </label>
+        <label class="field-label">Suggested update (optional)
+          <textarea id="flag-suggestion" rows="3"></textarea>
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="cancel-flag-btn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Submit Flag</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/assets/app.js" defer></script>
+</body>
+</html>

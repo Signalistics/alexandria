@@ -61,7 +61,7 @@ uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
 
 # Push a quick note or export distilled knowledge
 .venv/bin/alexandria drop --title "Release note" --subject ops --text "..."
-.venv/bin/alexandria export --format okf --out ./export-okf
+.venv/bin/alexandria export okf ./export-okf
 ```
 
 ## Connecting AI Agents (MCP)
@@ -80,6 +80,12 @@ uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
 ```
 
 **Streamable HTTP:** point any MCP client at `http://<host>:8780/mcp` with an `Authorization: Bearer <key>` header (or behind an authenticating reverse proxy using `auth.mode: proxy`).
+
+## Documentation
+
+- [Getting Started](docs/getting-started.md) — install, first ingest, Web UI tour, and sleep review
+- [Configuration Reference](docs/configuration.md) — sources, `distill_policy`, models, embedders, rerankers, Qdrant, and auth
+- [Connecting Agents & Clients](docs/connecting-agents.md) — stdio & Streamable HTTP MCP, push drops, `bisect`, and exports
 
 ## Testing
 
