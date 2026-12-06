@@ -543,7 +543,9 @@ def cmd_serve(
     console.print(f"Alexandria serving on http://{bind_host}:{bind_port}")
     console.print(f"  REST: http://{bind_host}:{bind_port}/api  (OpenAPI /docs)")
     console.print(f"  MCP:  http://{bind_host}:{bind_port}/mcp")
-    uvicorn.run(create_app(app), host=bind_host, port=bind_port)
+    # Keep proxy_headers=False so scope["client"] stays the real TCP peer IP for trusted_proxies checks
+    # (otherwise Uvicorn's default ProxyHeadersMiddleware overwrites 127.0.0.1 with X-Forwarded-For).
+    uvicorn.run(create_app(app), host=bind_host, port=bind_port, proxy_headers=False)
 
 
 @cli.command("mcp")
