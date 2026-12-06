@@ -1,0 +1,31 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install package and dev dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Lint and format check
+        run: |
+          ruff check src tests
+          ruff format --check src tests
+      - name: Run test suite
+        run: pytest -v
+      - name: Verify wheel includes bundled Web UI assets
+        run: |
+          python -m pip wheel --no-deps --wheel-dir /tmp/dist .
+          python -c "import glob, zipfile; z = zipfile.ZipFile(glob.glob('/tmp/dist/*.whl')[0]); names = set(z.namelist()); assert 'alexandria/serve/static/index.html' in names and 'alexandria/serve/static/app.js' in names and 'alexandria/serve/static/styles.css' in names, sorted(names)"

@@ -9,6 +9,7 @@ description = "A standalone, model-agnostic AI knowledge, document store, and hy
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
+authors = [{ name = "Signalistics" }]
 keywords = ["knowledge-base", "rag", "mcp", "markdown", "vault", "llm", "agents"]
 dependencies = [
   "pydantic>=2.7",
@@ -35,6 +36,11 @@ dev = [
 
 [project.scripts]
 alexandria = "alexandria.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Signalistics/alexandria"
+Repository = "https://github.com/Signalistics/alexandria"
+Issues = "https://github.com/Signalistics/alexandria/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
