@@ -71,9 +71,10 @@ def run_sleep(
     rep = SleepReport(run_id=run_id)
     ops_counter: collections.Counter[str] = collections.Counter()
 
-    with app.lock():
-        app.index.start_sleep_run(run_id)
-        regression_open = app.index.get_meta(REGRESSION_KEY) is not None
+    with app.sleep_lock():
+        with app.lock():
+            app.index.start_sleep_run(run_id)
+            regression_open = app.index.get_meta(REGRESSION_KEY) is not None
         cons = Consolidator(app, run_id)
         touched_subjects: set[str] = set()
         touched_units: set[str] = set()
@@ -82,41 +83,45 @@ def run_sleep(
             if control is not None:
                 control.check_pause_or_abort()
             change: Change = cons.decide(cand)
-            change.needs_review = needs_review(app, change, regression_open)
-            ops_counter[change.op.value] += 1
-            applied_d = 0
-            pending_d = 0
-            if change.op == Op.NOOP:
-                change.status = ChangeStatus.APPLIED
-                app.index.save_change(change)
-            elif change.needs_review:
-                app.index.save_change(change)
-                rep.pending += 1
-                pending_d = 1
-            else:
-                app.index.save_change(change)
-                try:
-                    apply_change(app, change)
-                except ReviewError as e:
-                    change.status = ChangeStatus.STALE
-                    change.note = str(e)
+            with app.lock():
+                reg_open = regression_open or (app.index.get_meta(REGRESSION_KEY) is not None)
+                change.needs_review = needs_review(app, change, reg_open)
+                ops_counter[change.op.value] += 1
+                applied_d = 0
+                pending_d = 0
+                if change.op == Op.NOOP:
+                    change.status = ChangeStatus.APPLIED
                     app.index.save_change(change)
-                    rep.errors.append(str(e))
-                    return 0, 0
-                rep.applied += 1
-                applied_d = 1
-                if change.unit is not None:
-                    touched_units.add(change.unit.id)
-                    touched_subjects.add(change.unit.subject)
-            cons.record(change)
-            return applied_d, pending_d
+                elif change.needs_review:
+                    app.index.save_change(change)
+                    rep.pending += 1
+                    pending_d = 1
+                else:
+                    app.index.save_change(change)
+                    try:
+                        apply_change(app, change)
+                    except ReviewError as e:
+                        change.status = ChangeStatus.STALE
+                        change.note = str(e)
+                        app.index.save_change(change)
+                        rep.errors.append(str(e))
+                        return 0, 0
+                    rep.applied += 1
+                    applied_d = 1
+                    if change.unit is not None:
+                        touched_units.add(change.unit.id)
+                        touched_subjects.add(change.unit.subject)
+                cons.record(change)
+                return applied_d, pending_d
 
         try:
             if control is not None:
                 control.check_pause_or_abort()
                 control.report(stage="triage", message="Triaging unconsolidated chunks…")
             plan = plan_batches(app, max_chunks, exclude_chunk_ids=exclude_chunk_ids)
-            app.index.mark_chunks_consolidated(plan.skipped)
+            if plan.skipped:
+                with app.lock():
+                    app.index.mark_chunks_consolidated(plan.skipped)
             rep.chunks_skipped = len(plan.skipped)
             total_batch_chunks = sum(len(b) for b in plan.batches)
             say(f"triage: {total_batch_chunks} chunks in {len(plan.batches)} batches")
@@ -169,7 +174,8 @@ def run_sleep(
                         continue
                     batch_applied += a_d
                     batch_pending += p_d
-                app.index.mark_chunks_consolidated([c.id for c in batch])
+                with app.lock():
+                    app.index.mark_chunks_consolidated([c.id for c in batch])
                 rep.batches += 1
                 rep.chunks_read += len(batch)
                 if control is not None:
@@ -231,25 +237,27 @@ def run_sleep(
             signal_cands = candidates_from_signals(app, app.index.list_signals(status=SignalStatus.OPEN))
             for cand, sig in signal_cands:
                 handle(cand)
-                app.index.set_signal_status(sig.id, SignalStatus.CONSUMED)
+                with app.lock():
+                    app.index.set_signal_status(sig.id, SignalStatus.CONSUMED)
                 rep.signals_used += 1
 
             # Reconcile dirty units & propose ARCHIVE for orphaned units.
             if control is not None:
                 control.check_pause_or_abort()
                 control.report(stage="reconcile", message="Reconciling dirty units…")
-            dirty_subjects = {u.subject for u in app.index.dirty_units()}
-            pr = reconcile_dirty_and_prune(app, run_id)
-            rep.dirty_reconciled = pr.dirty_reconciled
-            rep.archive_proposals = len(pr.archive_proposals)
-            rep.pending += rep.archive_proposals
-            touched_subjects |= dirty_subjects
+            with app.lock():
+                dirty_subjects = {u.subject for u in app.index.dirty_units()}
+                pr = reconcile_dirty_and_prune(app, run_id)
+                rep.dirty_reconciled = pr.dirty_reconciled
+                rep.archive_proposals = len(pr.archive_proposals)
+                rep.pending += rep.archive_proposals
+                touched_subjects |= dirty_subjects
 
-            rep.ops = dict(ops_counter)
-            rep.commit = app.git_store.commit(
-                f"Sleep {run_id}: {rep.applied} applied, {rep.pending} for review\n\n"
-                + ", ".join(f"{k} {v}" for k, v in sorted(ops_counter.items()))
-            )
+                rep.ops = dict(ops_counter)
+                rep.commit = app.git_store.commit(
+                    f"Sleep {run_id}: {rep.applied} applied, {rep.pending} for review\n\n"
+                    + ", ".join(f"{k} {v}" for k, v in sorted(ops_counter.items()))
+                )
 
             if briefs and touched_subjects:
                 if control is not None:
@@ -261,9 +269,10 @@ def run_sleep(
                 written_briefs, archived_briefs = refresh_briefs(app, touched_subjects)
                 rep.briefs = len(written_briefs)
                 if written_briefs or archived_briefs:
-                    app.git_store.commit(
-                        f"Sleep {run_id}: refresh {rep.briefs} topic briefs ({archived_briefs} archived)"
-                    )
+                    with app.lock():
+                        app.git_store.commit(
+                            f"Sleep {run_id}: refresh {rep.briefs} topic briefs ({archived_briefs} archived)"
+                        )
 
             rep.promoted = len(promote(app))
 
@@ -278,15 +287,18 @@ def run_sleep(
                 rep.rehearsal = rehearse(app, run_id, touched_units)
         except (JobAborted, LLMCancelled):
             rep.ops = dict(ops_counter)
-            app.index.finish_sleep_run(run_id, "abandoned", rep.stats())
-            app.git_store.commit(f"Sleep {run_id} (abandoned: {rep.applied} applied, {rep.pending} for review)")
+            with app.lock():
+                app.index.finish_sleep_run(run_id, "abandoned", rep.stats())
+                app.git_store.commit(f"Sleep {run_id} (abandoned: {rep.applied} applied, {rep.pending} for review)")
             raise JobAborted("job abandoned by user") from None
         except Exception as e:
             rep.ops = dict(ops_counter)
             rep.errors.append(f"{type(e).__name__}: {e}")
-            app.index.finish_sleep_run(run_id, "failed", rep.stats())
-            app.git_store.commit(f"Sleep {run_id} (partial, failed)")
+            with app.lock():
+                app.index.finish_sleep_run(run_id, "failed", rep.stats())
+                app.git_store.commit(f"Sleep {run_id} (partial, failed)")
             raise
 
-        app.index.finish_sleep_run(run_id, "ok" if not rep.errors else "ok_with_errors", rep.stats())
+        with app.lock():
+            app.index.finish_sleep_run(run_id, "ok" if not rep.errors else "ok_with_errors", rep.stats())
         return rep

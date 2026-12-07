@@ -451,3 +451,98 @@ def test_catchup_defers_poison_chunk_and_drains_rest(tmp_path: Path) -> None:
     finally:
         mgr.shutdown()
         app.close()
+
+
+def test_approve_and_reject_do_not_block_on_active_sleep_llm_call(tmp_path: Path) -> None:
+    from alexandria.model import Change, ChangeStatus, KnowledgeUnit, Op, UnitKind
+    from alexandria.sleep.cycle import run_sleep
+    from alexandria.sleep.review import approve, reject
+
+    vault = tmp_path / "vault"
+    (vault / "ops" / "reference").mkdir(parents=True)
+    (vault / "ops" / "reference" / "a.md").write_text(
+        "# Alpha\n\nAlpha service listens on port 9101 in production.\n", encoding="utf-8"
+    )
+
+    in_llm = threading.Event()
+    release_llm = threading.Event()
+
+    class _SlowExtractLLM:
+        def json(self, role: str, system: str, user: str, schema: type[Any], *, purpose: str, **kwargs: Any) -> Any:
+            in_llm.set()
+            release_llm.wait(timeout=5.0)
+            return schema.model_validate({"candidates": []})
+
+        def text(self, *args: Any, **kwargs: Any) -> TextResult:
+            return TextResult(text="ok")
+
+        def model_id(self, role: str, purpose: str) -> str:
+            return "stub"
+
+    cfg = Config(
+        name="TestAlexandria",
+        data_dir=str(tmp_path / "data"),
+        sources=[SourceConfig(name="vault", type="vault", path=str(vault))],
+    )
+    cfg.config_dir = tmp_path
+    app = App(cfg, llm=_SlowExtractLLM())
+    try:
+        run_wake(app)
+        u1 = KnowledgeUnit(
+            id="ku_live_approve",
+            kind=UnitKind.FACT,
+            title="Live approve fact",
+            body="Approval queue works during sleep.",
+            subject="ops",
+            acl=["everyone"],
+        )
+        c1 = Change(
+            id="chg_live_approve",
+            run_id="run_test",
+            op=Op.ADD,
+            title=u1.title,
+            unit=u1,
+            rationale="test",
+            needs_review=True,
+            status=ChangeStatus.PENDING,
+        )
+        c2 = Change(
+            id="chg_live_reject",
+            run_id="run_test",
+            op=Op.ADD,
+            title="Live reject fact",
+            unit=u1.model_copy(update={"id": "ku_live_reject", "title": "Live reject fact"}),
+            rationale="test",
+            needs_review=True,
+            status=ChangeStatus.PENDING,
+        )
+        app.index.save_change(c1)
+        app.index.save_change(c2)
+
+        sleep_err: list[BaseException] = []
+
+        def _run() -> None:
+            try:
+                run_sleep(app, briefs=False, rehearsal=False)
+            except BaseException as exc:
+                sleep_err.append(exc)
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        assert in_llm.wait(timeout=3.0), "sleep never reached LLM call"
+
+        t0 = time.monotonic()
+        res_app = approve(app, "chg_live_approve", by="reviewer")
+        res_rej = reject(app, "chg_live_reject", by="reviewer", note="nope")
+        elapsed = time.monotonic() - t0
+
+        assert res_app.status == ChangeStatus.APPLIED
+        assert res_rej.status == ChangeStatus.REJECTED
+        assert elapsed < 2.0, f"approve/reject blocked on sleep LLM call ({elapsed:.2f}s)"
+
+        release_llm.set()
+        t.join(timeout=5.0)
+        assert not sleep_err
+    finally:
+        release_llm.set()
+        app.close()

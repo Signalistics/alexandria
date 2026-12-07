@@ -1419,6 +1419,7 @@
       }
 
       if (target.classList.contains("approve-chg-btn")) {
+        if (target.disabled) return;
         const id = target.dataset.id;
         const card = target.closest("[data-change-id]");
         const titleEl = card?.querySelector(".edit-chg-title");
@@ -1426,6 +1427,9 @@
         const redactEl = card?.querySelector(".edit-chg-redact");
         const newTitle = titleEl && titleEl.value !== titleEl.dataset.orig ? titleEl.value : null;
         const newBody = bodyEl && bodyEl.value !== bodyEl.dataset.orig ? bodyEl.value : null;
+        const origLabel = target.textContent;
+        target.disabled = true;
+        target.textContent = "Approving…";
         try {
           await apiFetch(`/api/changes/${encodeURIComponent(id)}/approve`, {
             method: "POST",
@@ -1439,13 +1443,19 @@
           loadInbox();
           loadSubjects();
         } catch (err) {
+          target.disabled = false;
+          target.textContent = origLabel;
           showToast(err.message);
         }
         return;
       }
 
       if (target.classList.contains("reject-chg-btn")) {
+        if (target.disabled) return;
         const id = target.dataset.id;
+        const origLabel = target.textContent;
+        target.disabled = true;
+        target.textContent = "Rejecting…";
         try {
           await apiFetch(`/api/changes/${encodeURIComponent(id)}/reject`, {
             method: "POST",
@@ -1454,18 +1464,26 @@
           showToast(`Rejected ${id}`);
           loadInbox();
         } catch (err) {
+          target.disabled = false;
+          target.textContent = origLabel;
           showToast(err.message);
         }
         return;
       }
 
       if (target.classList.contains("dismiss-sig-btn")) {
+        if (target.disabled) return;
         const id = target.dataset.id;
+        const origLabel = target.textContent;
+        target.disabled = true;
+        target.textContent = "Dismissing…";
         try {
           await apiFetch(`/api/signals/${encodeURIComponent(id)}/dismiss`, { method: "POST" });
           showToast(`Dismissed ${id}`);
           loadInbox();
         } catch (err) {
+          target.disabled = false;
+          target.textContent = origLabel;
           showToast(err.message);
         }
         return;

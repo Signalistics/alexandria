@@ -52,6 +52,7 @@ class App:
         self.llm: LLM = llm or LLMRouter(cfg.llm, index=self.index)
         self.auth = AuthResolver(cfg.auth)
         self._lock_path = self.data_dir / "alexandria.lock"
+        self._sleep_lock_path = self.data_dir / "alexandria-sleep.lock"
         self.jobs = JobManager(self)
 
     def reload_llm(self) -> None:
@@ -69,10 +70,9 @@ class App:
         self.index.close()
 
     @contextmanager
-    def lock(self, *, blocking: bool = True) -> Iterator[None]:
-        """Cross-process OS file lock preventing concurrent ingest/sleep/reindex collisions."""
-        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    def _file_lock(self, path: Path, *, blocking: bool = True, busy_msg: str) -> Iterator[None]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             import fcntl
 
@@ -80,13 +80,33 @@ class App:
             try:
                 fcntl.flock(fd, flags)
             except BlockingIOError as e:
-                raise StoreError("another Alexandria ingest/sleep process holds the lock") from e
+                raise StoreError(busy_msg) from e
             try:
                 yield
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+    @contextmanager
+    def lock(self, *, blocking: bool = True) -> Iterator[None]:
+        """Short-lived cross-process OS lock serializing SQLite/GitStore mutations."""
+        with self._file_lock(
+            self._lock_path,
+            blocking=blocking,
+            busy_msg="another Alexandria write operation holds the lock",
+        ):
+            yield
+
+    @contextmanager
+    def sleep_lock(self, *, blocking: bool = True) -> Iterator[None]:
+        """Cross-process OS lock serializing background sleep/catchup runs without blocking review actions."""
+        with self._file_lock(
+            self._sleep_lock_path,
+            blocking=blocking,
+            busy_msg="another Alexandria sleep process holds the lock",
+        ):
+            yield
 
     def visible_lint_issues(
         self,
