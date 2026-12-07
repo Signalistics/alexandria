@@ -11,7 +11,7 @@ from collections.abc import Callable
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
 
-from ..errors import LLMTruncated
+from ..errors import LLMTimeout, LLMTruncated
 from ..ingest.traces import AGENT, speaker_of
 from ..model import Candidate, Chunk, DistillMode, Signal, SignalKind, SourceRef, TrustLevel, UnitKind, sha256
 from ..security import acl as acl_mod
@@ -269,15 +269,16 @@ def extract_adaptive(
     chunks: list[Chunk],
     say: Callable[[str], None] | None = None,
 ) -> tuple[list[Candidate], int]:
-    """Extract, halving the batch automatically whenever a small local model truncates output."""
+    """Extract, halving the batch automatically whenever a model truncates or times out on a heavy batch."""
     try:
         return extract_batch(app, chunks)
-    except LLMTruncated:
+    except (LLMTruncated, LLMTimeout) as exc:
         if len(chunks) == 1:
             raise
         mid = len(chunks) // 2
         if say:
-            say(f"extract: truncated; splitting {len(chunks)} chunks into {mid} + {len(chunks) - mid}")
+            reason = "timed out" if isinstance(exc, LLMTimeout) else "truncated"
+            say(f"extract: {reason}; splitting {len(chunks)} chunks into {mid} + {len(chunks) - mid}")
         a_cands, a_drop = extract_adaptive(app, chunks[:mid], say)
         b_cands, b_drop = extract_adaptive(app, chunks[mid:], say)
         return a_cands + b_cands, a_drop + b_drop

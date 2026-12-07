@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from .errors import LLMError, LLMTimeout
+from .llm.router import is_outage
 from .model import utcnow
 
 if TYPE_CHECKING:
@@ -114,6 +116,17 @@ class _JobRecord:
     last_status: str | None = None
     last_error: str | None = None
     last_summary: dict[str, Any] | None = None
+
+
+def _sleep_interruptible(ctrl: JobControl, seconds: float) -> None:
+    """Sleep while remaining immediately responsive to Pause and Abandon requests."""
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        ctrl.check_pause_or_abort()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.25, remaining))
 
 
 class JobManager:
@@ -356,6 +369,9 @@ class JobManager:
                 do_rehearsal = (
                     self.app.cfg.sleep.catchup_rehearsal_at_end if rehearsal_at_end is None else rehearsal_at_end
                 )
+                max_outage_retries = max(0, int(self.app.cfg.sleep.catchup_outage_retries))
+                outage_backoff = max(0.0, float(self.app.cfg.sleep.catchup_outage_backoff_s))
+                outage_streak = 0
                 wave = 0
                 total_read = 0
                 total_applied = 0
@@ -373,15 +389,40 @@ class JobManager:
                         stage="extract",
                         message=f"Wave {wave} · {remaining} chunks left in queue",
                     )
-                    rep = run_sleep(
-                        self.app,
-                        max_chunks=w_size,
-                        briefs=False,
-                        rehearsal=False,
-                        control=ctrl,
-                        cumulative_progress=True,
-                        progress=lambda msg, w=wave: ctrl.report(message=f"Wave {w} · {msg}"),
-                    )
+                    try:
+                        rep = run_sleep(
+                            self.app,
+                            max_chunks=w_size,
+                            briefs=False,
+                            rehearsal=False,
+                            control=ctrl,
+                            cumulative_progress=True,
+                            progress=lambda msg, w=wave: ctrl.report(message=f"Wave {w} · {msg}"),
+                        )
+                    except LLMError as exc:
+                        if not (is_outage(exc) or isinstance(exc, LLMTimeout)) or outage_streak >= max_outage_retries:
+                            raise
+                        outage_streak += 1
+                        delay = min(60.0, outage_backoff * (2 ** (outage_streak - 1)))
+                        log.warning(
+                            "Catchup wave %d paused on transient LLM failure (%s); retrying in %.1fs (%d/%d)",
+                            wave,
+                            exc,
+                            delay,
+                            outage_streak,
+                            max_outage_retries,
+                        )
+                        ctrl.report(
+                            stage="waiting_llm",
+                            message=(
+                                f"LLM slow/unreachable — retrying wave {wave} in {int(round(delay))}s "
+                                f"({outage_streak}/{max_outage_retries})…"
+                            ),
+                        )
+                        wave -= 1
+                        _sleep_interruptible(ctrl, delay)
+                        continue
+                    outage_streak = 0
                     total_read += rep.chunks_read + rep.chunks_skipped
                     total_applied += rep.applied
                     total_pending += rep.pending
@@ -393,16 +434,44 @@ class JobManager:
 
                 ctrl.check_pause_or_abort()
                 if do_briefs or do_rehearsal:
-                    ctrl.report(stage="briefs", message="Final pass: refreshing topic briefs & rehearsal probes…")
-                    final_rep = run_sleep(
-                        self.app,
-                        max_chunks=1,
-                        briefs=do_briefs,
-                        rehearsal=do_rehearsal,
-                        control=ctrl,
-                        cumulative_progress=True,
-                        progress=lambda msg: ctrl.report(message=f"Final pass · {msg}"),
-                    )
+                    final_streak = 0
+                    while True:
+                        ctrl.check_pause_or_abort()
+                        ctrl.report(stage="briefs", message="Final pass: refreshing topic briefs & rehearsal probes…")
+                        try:
+                            final_rep = run_sleep(
+                                self.app,
+                                max_chunks=1,
+                                briefs=do_briefs,
+                                rehearsal=do_rehearsal,
+                                control=ctrl,
+                                cumulative_progress=True,
+                                progress=lambda msg: ctrl.report(message=f"Final pass · {msg}"),
+                            )
+                            break
+                        except LLMError as exc:
+                            if (
+                                not (is_outage(exc) or isinstance(exc, LLMTimeout))
+                                or final_streak >= max_outage_retries
+                            ):
+                                raise
+                            final_streak += 1
+                            delay = min(60.0, outage_backoff * (2 ** (final_streak - 1)))
+                            log.warning(
+                                "Catchup final pass paused on transient LLM failure (%s); retrying in %.1fs (%d/%d)",
+                                exc,
+                                delay,
+                                final_streak,
+                                max_outage_retries,
+                            )
+                            ctrl.report(
+                                stage="waiting_llm",
+                                message=(
+                                    f"LLM slow/unreachable — retrying final pass in {int(round(delay))}s "
+                                    f"({final_streak}/{max_outage_retries})…"
+                                ),
+                            )
+                            _sleep_interruptible(ctrl, delay)
                     total_applied += final_rep.applied
                     total_pending += final_rep.pending
                     total_errors.extend(final_rep.errors)

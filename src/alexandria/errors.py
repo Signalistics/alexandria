@@ -31,6 +31,10 @@ class LLMTruncated(LLMError):
     """Model output was truncated at token limit."""
 
 
+class LLMTimeout(LLMError):
+    """Model server timed out before completing the request."""
+
+
 class ReviewError(AlexandriaError):
     """Review gate or change-application error."""
 

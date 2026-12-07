@@ -7,6 +7,7 @@ Adapted from Santhosraj/distill (MIT): per-step role routing, graceful structure
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
@@ -16,15 +17,18 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from ..config import LLMConfig, ModelRef, ProviderConfig
-from ..errors import LLMError, LLMTruncated
+from ..errors import LLMError, LLMTimeout, LLMTruncated
 from ..model import sha256
 from ..store.index import Index
+
+log = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.M)
 _STRUCTURED_LEVELS = ["json_schema", "json_object", "prompt"]
+_RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
 
 class TextResult(BaseModel):
@@ -62,7 +66,17 @@ class LLM(Protocol):
 
 
 def is_outage(err: LLMError) -> bool:
-    return isinstance(err.__cause__, httpx.TransportError) or "cannot reach" in str(err)
+    """True when the LLM provider appears unreachable/down (not an isolated slow-prompt timeout)."""
+    if isinstance(err, LLMTimeout):
+        return False
+    if isinstance(err.__cause__, httpx.TimeoutException):
+        return False
+    if isinstance(err.__cause__, httpx.TransportError):
+        return True
+    msg = str(err)
+    return any(
+        needle in msg for needle in ("cannot reach", "returned HTTP 502", "returned HTTP 503", "returned HTTP 504")
+    )
 
 
 def list_available_models(cfg: LLMConfig, *, timeout_s: float = 2.5) -> list[str]:
@@ -130,6 +144,7 @@ class Endpoint:
             base_url=base,
             headers=headers,
             timeout=cfg.timeout_s,
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
             transport=transport,
         )
 
@@ -241,6 +256,17 @@ class LLMRouter:
                 )
             return self._endpoints[provider]
 
+    def _retry_delay(self, ep: Endpoint, attempt: int, retry_after: str | None = None) -> float:
+        if retry_after:
+            try:
+                val = float(retry_after.strip())
+                if val >= 0:
+                    return min(30.0, val)
+            except ValueError:
+                pass
+        base = max(0.0, float(ep.cfg.retry_backoff_s))
+        return min(30.0, base * (2**attempt))
+
     def _chat(
         self,
         ep: Endpoint,
@@ -249,16 +275,61 @@ class LLMRouter:
         schema: dict[str, Any] | None,
         max_tokens: int | None,
     ) -> tuple[str, dict[str, Any], int]:
+        max_retries = max(0, int(ep.cfg.max_retries))
+        attempt = 0
         while True:
             path, body = ep.build_request(model, messages, schema, max_tokens)
             t0 = time.perf_counter()
             try:
                 resp = ep.client.post(path, json=body)
+            except httpx.TimeoutException as e:
+                if attempt < max_retries:
+                    delay = self._retry_delay(ep, attempt)
+                    log.warning(
+                        "LLM provider %r timed out (attempt %d/%d); retrying in %.1fs",
+                        ep.name,
+                        attempt + 1,
+                        max_retries + 1,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
+                raise LLMTimeout(f"LLM provider {ep.name!r} timed out after {attempt + 1} attempts: {e}") from e
             except httpx.TransportError as e:
+                if attempt < max_retries:
+                    delay = self._retry_delay(ep, attempt)
+                    log.warning(
+                        "LLM provider %r transport error (%s, attempt %d/%d); retrying in %.1fs",
+                        ep.name,
+                        e,
+                        attempt + 1,
+                        max_retries + 1,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    attempt += 1
+                    continue
                 raise LLMError(f"cannot reach LLM provider {ep.name!r}: {e}") from e
             latency_ms = int((time.perf_counter() - t0) * 1000)
 
             if resp.status_code in (400, 422) and schema is not None and ep.step_down():
+                continue
+            if resp.status_code in _RETRYABLE_STATUS and attempt < max_retries:
+                delay = self._retry_delay(ep, attempt, resp.headers.get("retry-after"))
+                log.warning(
+                    "LLM provider %r returned HTTP %d (attempt %d/%d); retrying in %.1fs",
+                    ep.name,
+                    resp.status_code,
+                    attempt + 1,
+                    max_retries + 1,
+                    delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                attempt += 1
                 continue
             if resp.status_code >= 400:
                 raise LLMError(f"LLM provider {ep.name!r} returned HTTP {resp.status_code}: {resp.text[:300]}")

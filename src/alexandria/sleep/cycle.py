@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..errors import LLMError, ReviewError
+from ..errors import LLMError, LLMTimeout, ReviewError
 from ..jobs import JobAborted, JobControl
 from ..llm.router import is_outage
 from ..model import Candidate, Change, ChangeStatus, Op, SignalStatus, UnitStatus, new_id
@@ -157,7 +157,13 @@ def run_sleep(
                         message=f"Consolidating {len(cands)} candidates from batch {batch_idx}/{len(plan.batches)}",
                     )
                 for cand in cands:
-                    a_d, p_d = handle(cand)
+                    try:
+                        a_d, p_d = handle(cand)
+                    except LLMError as e:
+                        if is_outage(e):
+                            raise
+                        rep.errors.append(f"consolidate {cand.title[:40]}: {e}")
+                        continue
                     batch_applied += a_d
                     batch_pending += p_d
                 app.index.mark_chunks_consolidated([c.id for c in batch])
@@ -170,6 +176,20 @@ def run_sleep(
                         batches_done=rep.batches,
                         batches_total=len(plan.batches),
                     )
+
+            consecutive_timeouts = 0
+
+            def _handle_batch_error(batch_idx: int, err: LLMError) -> None:
+                nonlocal consecutive_timeouts
+                if is_outage(err):
+                    raise err
+                if isinstance(err, LLMTimeout):
+                    consecutive_timeouts += 1
+                    if consecutive_timeouts >= 3:
+                        raise err
+                else:
+                    consecutive_timeouts = 0
+                rep.errors.append(f"batch {batch_idx}: {err}")
 
             if workers > 1 and len(plan.batches) > 1:
                 # Extract in parallel windows while consolidating strictly in deterministic batch order.
@@ -187,10 +207,9 @@ def run_sleep(
                         results = [f.result() for f in futures]
                     for offset, (batch, (cands, dropped, err)) in enumerate(zip(window, results, strict=True)):
                         if err is not None:
-                            if is_outage(err):
-                                raise err
-                            rep.errors.append(f"batch {start + offset + 1}: {err}")
+                            _handle_batch_error(start + offset + 1, err)
                             continue
+                        consecutive_timeouts = 0
                         _finish_batch(start + offset + 1, batch, cands, dropped)
             else:
                 for i, batch in enumerate(plan.batches, 1):
@@ -198,10 +217,9 @@ def run_sleep(
                         control.check_pause_or_abort()
                     cands, dropped, err = _extract_one(i, batch)
                     if err is not None:
-                        if is_outage(err):
-                            raise err
-                        rep.errors.append(f"batch {i}: {err}")
+                        _handle_batch_error(i, err)
                         continue
+                    consecutive_timeouts = 0
                     _finish_batch(i, batch, cands, dropped)
 
             if control is not None:

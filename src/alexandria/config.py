@@ -90,7 +90,9 @@ class ProviderConfig(BaseModel):
     api: Literal["auto", "openai", "ollama"] = "auto"
     api_key_env: str | None = None
     structured: Literal["json_schema", "json_object", "prompt"] = "json_schema"
-    timeout_s: float = 120.0
+    timeout_s: float = 180.0
+    max_retries: int = 3
+    retry_backoff_s: float = 2.0
     num_ctx: int = 8192
     think: bool = False
     extra_body: dict[str, Any] = Field(default_factory=dict)
@@ -120,7 +122,9 @@ class LLMConfig(BaseModel):
     api: Literal["auto", "openai", "ollama"] = "auto"
     api_key_env: str | None = None
     structured: Literal["json_schema", "json_object", "prompt"] = "json_schema"
-    timeout_s: float = 120.0
+    timeout_s: float = 180.0
+    max_retries: int = 3
+    retry_backoff_s: float = 2.0
     num_ctx: int = 8192
     think: bool = False
     temperature: float = 0.1
@@ -140,6 +144,8 @@ class LLMConfig(BaseModel):
                 api_key_env=self.api_key_env,
                 structured=self.structured,
                 timeout_s=self.timeout_s,
+                max_retries=self.max_retries,
+                retry_backoff_s=self.retry_backoff_s,
                 num_ctx=self.num_ctx,
                 think=self.think,
                 extra_body=dict(self.extra_body),
@@ -240,6 +246,8 @@ class SleepConfig(BaseModel):
     catchup_wave_size: int = 400
     catchup_briefs_at_end: bool = True
     catchup_rehearsal_at_end: bool = True
+    catchup_outage_retries: int = 12
+    catchup_outage_backoff_s: float = 10.0
     min_chunk_chars: int = 40
     similar_k: int = 6
     similarity_floor: float = 0.15
