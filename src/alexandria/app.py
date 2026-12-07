@@ -53,13 +53,21 @@ class App:
         self.auth = AuthResolver(cfg.auth)
         self._lock_path = self.data_dir / "alexandria.lock"
         self._sleep_lock_path = self.data_dir / "alexandria-sleep.lock"
+        self._wake_lock_path = self.data_dir / "alexandria-wake.lock"
         self.jobs = JobManager(self)
+        # Sweep any orphaned `running` sleep_runs from a prior crash/restart if no sleep process is live.
+        try:
+            with self.sleep_lock(blocking=False):
+                self.index.mark_orphaned_sleep_runs()
+        except StoreError:
+            pass
 
     def reload_llm(self) -> None:
-        """Rebuild the live LLMRouter after config edits without touching injected test stubs."""
+        """Rebuild the live LLMRouter after config edits without closing in-flight HTTP streams."""
         if isinstance(self.llm, LLMRouter):
-            self.llm.close()
+            old = self.llm
             self.llm = LLMRouter(self.cfg.llm, index=self.index)
+            old.retire()
 
     def close(self) -> None:
         self.jobs.shutdown()
@@ -105,6 +113,16 @@ class App:
             self._sleep_lock_path,
             blocking=blocking,
             busy_msg="another Alexandria sleep process holds the lock",
+        ):
+            yield
+
+    @contextmanager
+    def wake_lock(self, *, blocking: bool = True) -> Iterator[None]:
+        """Cross-process OS lock serializing wake ingest passes without blocking review actions during I/O."""
+        with self._file_lock(
+            self._wake_lock_path,
+            blocking=blocking,
+            busy_msg="another Alexandria wake process holds the lock",
         ):
             yield
 

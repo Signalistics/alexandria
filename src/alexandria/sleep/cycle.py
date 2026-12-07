@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import collections
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -79,10 +79,12 @@ def run_sleep(
         touched_subjects: set[str] = set()
         touched_units: set[str] = set()
 
+        cancel_ev = control.abort_event if control is not None else None
+
         def handle(cand: Candidate) -> tuple[int, int]:
             if control is not None:
                 control.check_pause_or_abort()
-            change: Change = cons.decide(cand)
+            change: Change = cons.decide(cand, cancel_event=cancel_ev)
             with app.lock():
                 reg_open = regression_open or (app.index.get_meta(REGRESSION_KEY) is not None)
                 change.needs_review = needs_review(app, change, reg_open)
@@ -144,13 +146,16 @@ def run_sleep(
                     )
 
             workers = max(1, int(app.cfg.sleep.concurrency))
-            cancel_ev = control.abort_event if control is not None else None
 
             def _extract_one(idx: int, batch: list[Any]) -> tuple[list[Candidate], int, LLMError | None]:
+                if cancel_ev is not None and cancel_ev.is_set():
+                    raise LLMCancelled("extraction cancelled")
                 say(f"extract: batch {idx}/{len(plan.batches)} ({len(batch)} chunks)")
                 try:
                     cands, dropped = extract_adaptive(app, batch, say, cancel_event=cancel_ev)
                     return cands, dropped, None
+                except LLMCancelled:
+                    raise
                 except LLMError as e:
                     return [], 0, e
 
@@ -202,25 +207,48 @@ def run_sleep(
                 rep.failed_chunks.extend(c.id for c in batch)
 
             if workers > 1 and len(plan.batches) > 1:
-                # Extract in parallel windows while consolidating strictly in deterministic batch order.
-                for start in range(0, len(plan.batches), workers):
-                    if control is not None:
-                        control.check_pause_or_abort()
-                        end_idx = min(start + workers, len(plan.batches))
-                        control.report(
-                            stage="extract",
-                            message=f"Extracting batches {start + 1}–{end_idx}/{len(plan.batches)} (×{workers})",
-                        )
-                    window = plan.batches[start : start + workers]
-                    with ThreadPoolExecutor(max_workers=min(workers, len(window))) as pool:
-                        futures = [pool.submit(_extract_one, start + offset + 1, b) for offset, b in enumerate(window)]
-                        results = [f.result() for f in futures]
-                    for offset, (batch, (cands, dropped, err)) in enumerate(zip(window, results, strict=True)):
+                # Sliding-window producer-consumer pipeline: prefetch up to `workers` extract batches so
+                # extraction overlaps with deterministic sequential consolidation without oversubscribing GPU slots.
+                in_flight: collections.deque[
+                    tuple[int, list[Any], Future[tuple[list[Candidate], int, LLMError | None]]]
+                ] = collections.deque()
+                next_submit = 0
+                total_batches = len(plan.batches)
+                pool = ThreadPoolExecutor(max_workers=min(workers, total_batches))
+                try:
+                    while next_submit < total_batches or in_flight:
+                        if control is not None:
+                            control.check_pause_or_abort()
+                        while next_submit < total_batches and len(in_flight) < workers:
+                            if control is not None and (control.is_paused or control.is_aborted):
+                                break
+                            b_idx = next_submit + 1
+                            batch_ref = plan.batches[next_submit]
+                            fut = pool.submit(_extract_one, b_idx, batch_ref)
+                            in_flight.append((b_idx, batch_ref, fut))
+                            next_submit += 1
+                        if not in_flight:
+                            continue
+                        b_idx, batch_ref, fut = in_flight.popleft()
+                        if control is not None:
+                            active_span = f"{b_idx}–{next_submit}" if next_submit > b_idx else str(b_idx)
+                            control.report(
+                                stage="extract",
+                                message=f"Pipelining batches {active_span}/{total_batches} (×{workers})",
+                            )
+                        cands, dropped, err = fut.result()
                         if err is not None:
-                            _handle_batch_error(start + offset + 1, batch, err)
+                            _handle_batch_error(b_idx, batch_ref, err)
                             continue
                         consecutive_timeouts = 0
-                        _finish_batch(start + offset + 1, batch, cands, dropped)
+                        _finish_batch(b_idx, batch_ref, cands, dropped)
+                except BaseException:
+                    for _idx, _b, fut in in_flight:
+                        fut.cancel()
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
             else:
                 for i, batch in enumerate(plan.batches, 1):
                     if control is not None:
@@ -266,7 +294,7 @@ def run_sleep(
                         stage="briefs", message=f"Refreshing topic briefs ({len(touched_subjects)} subjects)…"
                     )
                 say(f"anticipate: refreshing briefs for {len(touched_subjects)} subject(s)")
-                written_briefs, archived_briefs = refresh_briefs(app, touched_subjects)
+                written_briefs, archived_briefs = refresh_briefs(app, touched_subjects, control=control)
                 rep.briefs = len(written_briefs)
                 if written_briefs or archived_briefs:
                     with app.lock():
@@ -283,8 +311,8 @@ def run_sleep(
                 say("rehearse: generating probes and checking retention")
                 fetched_touched = app.index.units_by_id(touched_units) if touched_units else {}
                 new_units = [u for u in fetched_touched.values() if u.status == UnitStatus.ACTIVE]
-                rep.probes_created = ensure_probes(app, new_units)
-                rep.rehearsal = rehearse(app, run_id, touched_units)
+                rep.probes_created = ensure_probes(app, new_units, control=control)
+                rep.rehearsal = rehearse(app, run_id, touched_units, control=control)
         except (JobAborted, LLMCancelled):
             rep.ops = dict(ops_counter)
             with app.lock():

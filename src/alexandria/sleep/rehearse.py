@@ -6,11 +6,12 @@ Adapted from Santhosraj/distill (MIT).
 from __future__ import annotations
 
 import random
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from ..errors import LLMError
+from ..errors import LLMCancelled, LLMError
 from ..llm.router import is_outage
 from ..model import (
     ADMIN,
@@ -30,6 +31,7 @@ from .review import REGRESSION_KEY
 
 if TYPE_CHECKING:
     from ..app import App
+    from ..jobs import JobControl
 
 
 @dataclass
@@ -53,7 +55,7 @@ class PruneReport:
     archive_proposals: list[Change] = field(default_factory=list)
 
 
-def ensure_probes(app: App, units: list[KnowledgeUnit]) -> int:
+def ensure_probes(app: App, units: list[KnowledgeUnit], *, control: JobControl | None = None) -> int:
     todo: list[KnowledgeUnit] = []
     for u in units:
         if u.kind == UnitKind.BRIEF or u.status != UnitStatus.ACTIVE:
@@ -65,7 +67,14 @@ def ensure_probes(app: App, units: list[KnowledgeUnit]) -> int:
     if not todo:
         return 0
 
+    cancel_ev = control.abort_event if control is not None else None
+
     def _gen(u: KnowledgeUnit) -> tuple[KnowledgeUnit, ProbeOut | None, LLMError | None]:
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise LLMCancelled("probe generation cancelled")
+        llm_kw: dict[str, Any] = {}
+        if cancel_ev is not None:
+            llm_kw["cancel_event"] = cancel_ev
         try:
             out = app.llm.json(
                 "fast",
@@ -73,8 +82,11 @@ def ensure_probes(app: App, units: list[KnowledgeUnit]) -> int:
                 f"Title: {u.title}\n\n{u.body}",
                 ProbeOut,
                 purpose="probe",
+                **llm_kw,
             )
             return u, out, None
+        except LLMCancelled:
+            raise
         except LLMError as e:
             return u, None, e
 
@@ -83,7 +95,11 @@ def ensure_probes(app: App, units: list[KnowledgeUnit]) -> int:
         with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
             results = list(pool.map(_gen, todo))
     else:
-        results = [_gen(u) for u in todo]
+        results = []
+        for u in todo:
+            if control is not None:
+                control.check_pause_or_abort()
+            results.append(_gen(u))
 
     made = 0
     for u, out, err in results:
@@ -97,18 +113,30 @@ def ensure_probes(app: App, units: list[KnowledgeUnit]) -> int:
     return made
 
 
-def judge_answer(app: App, question: str, reference: str, candidate: str) -> JudgeOut:
+def judge_answer(
+    app: App,
+    question: str,
+    reference: str,
+    candidate: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> JudgeOut:
+    llm_kw: dict[str, Any] = {}
+    if cancel_event is not None:
+        llm_kw["cancel_event"] = cancel_event
     return app.llm.json(
         "fast",
         JUDGE_SYSTEM,
         f"Question: {question}\n\nReference answer: {reference}\n\nCandidate answer: {candidate}",
         JudgeOut,
         purpose="judge",
+        **llm_kw,
     )
 
 
-def rehearse(app: App, run_id: str, touched: set[str]) -> RehearsalReport:
+def rehearse(app: App, run_id: str, touched: set[str], *, control: JobControl | None = None) -> RehearsalReport:
     rep = RehearsalReport()
+    cancel_ev = control.abort_event if control is not None else None
     probes = [p for p in app.index.active_probes() if p.unit_id not in touched]
     units = app.index.units_by_id([p.unit_id for p in probes]) if probes else {}
     candidates = [
@@ -119,9 +147,13 @@ def rehearse(app: App, run_id: str, touched: set[str]) -> RehearsalReport:
     rng = random.Random(run_id)  # noqa: S311 -- deterministic sampling, not security
     sample = rng.sample(candidates, min(app.cfg.sleep.probe_sample, len(candidates)))
     for p in sample:
+        if control is not None:
+            control.check_pause_or_abort()
         try:
-            ans = ask(app, p.question, [ADMIN], log=False)
-            verdict = judge_answer(app, p.question, p.answer, ans.text)
+            ans = ask(app, p.question, [ADMIN], log=False, cancel_event=cancel_ev)
+            verdict = judge_answer(app, p.question, p.answer, ans.text, cancel_event=cancel_ev)
+        except LLMCancelled:
+            raise
         except LLMError as e:
             if is_outage(e):
                 raise

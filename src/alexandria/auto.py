@@ -8,11 +8,9 @@ import logging
 import threading
 from typing import TYPE_CHECKING
 
-from .ingest.wake import run_wake
-from .sleep.cycle import run_sleep
-
 if TYPE_CHECKING:
     from .app import App
+    from .jobs import JobMode
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +77,18 @@ class Scheduler:
                 return f"scheduled ({cfg.sleep_at})"
         return None
 
+    def _run_via_jobs(self, mode: JobMode) -> bool:
+        """Start `mode` via JobManager (visible & controllable in UI) and wait until idle or stopped."""
+        snap = self.app.jobs.start_or_resume(mode=mode)
+        if snap.get("kind") != mode:
+            return False
+        while self.app.jobs.is_active and not self._stop.is_set():
+            self._stop.wait(0.25)
+        final = self.app.jobs.snapshot()
+        if final.get("last_status") == "error":
+            log.warning("Scheduled %s failed: %s", mode, final.get("last_error"))
+        return True
+
     def tick(self, now: datetime.datetime | None = None) -> dict[str, str | bool]:
         now = now or datetime.datetime.now().astimezone()
         ran: dict[str, str | bool] = {"wake": False, "sleep": False}
@@ -86,18 +96,20 @@ class Scheduler:
             return ran
         if self.should_wake(now):
             try:
-                run_wake(self.app)
-                self._last_wake = now
-                ran["wake"] = True
+                if self._run_via_jobs("wake"):
+                    self._last_wake = now
+                    ran["wake"] = True
             except Exception as exc:
                 self._last_wake = now  # Back off until next wake interval.
                 log.warning("Scheduled wake failed: %s", exc)
+        if self._stop.is_set() or self.app.jobs.is_active:
+            return ran
         reason = self.should_sleep(now)
         if reason is not None:
             try:
-                run_sleep(self.app)
-                self._last_sleep = now
-                ran["sleep"] = reason
+                if self._run_via_jobs("sleep"):
+                    self._last_sleep = now
+                    ran["sleep"] = reason
             except Exception as exc:
                 self._last_sleep = now  # Back off for min_minutes_between_sleeps on failure.
                 log.warning("Scheduled sleep (%s) failed: %s", reason, exc)

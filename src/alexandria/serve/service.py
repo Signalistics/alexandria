@@ -23,7 +23,7 @@ from ..model import (
 )
 from ..security.acl import combine, normalize, visible
 from ..security.auth import personal_group
-from ..sleep.review import describe_change
+from ..sleep.review import change_visible_to, describe_change
 
 if TYPE_CHECKING:
     from ..app import App
@@ -63,18 +63,7 @@ def change_visible(
     units_cache: Mapping[str, KnowledgeUnit] | None = None,
 ) -> bool:
     """Return True iff `groups` may see the change's unit AND every targeted existing unit."""
-    if change.unit is not None and not visible(change.unit.acl, groups):
-        return False
-    if change.target_ids:
-        if units_cache is not None:
-            targets = {tid: units_cache[tid] for tid in change.target_ids if tid in units_cache}
-        else:
-            targets = app.index.units_by_id(change.target_ids)
-        for tid in change.target_ids:
-            t = targets.get(tid)
-            if t is not None and not visible(t.acl, groups):
-                return False
-    return True
+    return change_visible_to(app, change, groups, units_cache=units_cache)
 
 
 def get_document_detail(app: App, doc_id: str, caller: Caller) -> dict[str, Any] | None:
@@ -171,18 +160,53 @@ def build_inbox_payload(
     caller: Caller,
     *,
     include_auto_applied: bool = True,
+    include_lint: bool = True,
     lint_limit: int | None = None,
+    pending_limit: int = 100,
+    pending_offset: int = 0,
 ) -> dict[str, Any]:
-    """Assemble an ACL-filtered reviewer inbox payload with batched unit lookups."""
-    pending_raw = app.index.list_changes(status=ChangeStatus.PENDING)
+    """Assemble an ACL-filtered reviewer inbox payload with batched unit/dependency lookups.
+
+    Pending changes are ordered actionable-first (ready before blocked) and oldest-first within each
+    group so parent changes always surface before their dependent children.
+    """
+    fetch_cap = max(pending_limit + pending_offset, 2000)
+    pending_raw = app.index.list_changes(status=ChangeStatus.PENDING, limit=fetch_cap, order="asc")
     applied_raw = app.index.list_changes(status=ChangeStatus.APPLIED, limit=40) if include_auto_applied else []
-    all_target_ids = {tid for c in (*pending_raw, *applied_raw) for tid in c.target_ids}
+
+    dep_ids = {c.depends_on for c in pending_raw if c.depends_on}
+    changes_cache: dict[str, Change] = {c.id: c for c in pending_raw}
+    missing_dep_ids = dep_ids - set(changes_cache)
+    if missing_dep_ids:
+        changes_cache.update(app.index.changes_by_id(missing_dep_ids))
+
+    all_target_ids = {tid for c in (*pending_raw, *applied_raw, *changes_cache.values()) for tid in c.target_ids}
     units_cache = app.index.units_by_id(all_target_ids) if all_target_ids else {}
 
+    visible_pending = [c for c in pending_raw if change_visible(app, c, caller.groups, units_cache=units_cache)]
+    ready_pending: list[Change] = []
+    blocked_pending: list[Change] = []
+    for c in visible_pending:
+        dep = changes_cache.get(c.depends_on) if c.depends_on else None
+        if not c.depends_on or (dep is not None and dep.status == ChangeStatus.APPLIED):
+            ready_pending.append(c)
+        else:
+            blocked_pending.append(c)
+
+    ordered_pending = [*ready_pending, *blocked_pending]
+    pending_total = len(ordered_pending)
+    ready_count = len(ready_pending)
+    page = ordered_pending[pending_offset : pending_offset + pending_limit]
+
     pending = [
-        describe_change(app, c, caller_groups=caller.groups)
-        for c in pending_raw
-        if change_visible(app, c, caller.groups, units_cache=units_cache)
+        describe_change(
+            app,
+            c,
+            caller_groups=caller.groups,
+            units_cache=units_cache,
+            changes_cache=changes_cache,
+        )
+        for c in page
     ]
     flags = [
         s.model_dump(mode="json")
@@ -195,12 +219,21 @@ def build_inbox_payload(
         if visible(s.acl, caller.groups)
     ]
     lint_all = app.visible_lint_issues(caller)
-    lint_slice = lint_all[:lint_limit] if lint_limit is not None else lint_all
+    lint_count = len(lint_all)
+    if include_lint:
+        lint_slice = lint_all[:lint_limit] if lint_limit is not None else lint_all
+        lint_payload = [i.model_dump() for i in lint_slice]
+    else:
+        lint_payload = []
+
     payload: dict[str, Any] = {
         "pending_changes": pending,
+        "pending_total": pending_total,
+        "ready_count": ready_count,
         "flags": flags,
         "gaps": gaps,
-        "lint_issues": [i.model_dump() for i in lint_slice],
+        "lint_count": lint_count,
+        "lint_issues": lint_payload,
     }
     if include_auto_applied:
         payload["auto_applied"] = [

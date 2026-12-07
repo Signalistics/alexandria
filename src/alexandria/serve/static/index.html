@@ -36,6 +36,7 @@
       </nav>
     </div>
     <div class="topbar-right">
+      <button id="topbar-job-pill" class="job-pill admin-only hidden" type="button" title="View active background job"></button>
       <button id="open-drop-btn" class="btn btn-subtle btn-sm">+ Drop Note / File</button>
       <span id="caller-pill" class="caller-pill muted"></span>
       <button id="logout-btn" class="btn btn-ghost btn-sm hidden">Sign out</button>
@@ -105,7 +106,29 @@
         <button id="refresh-inbox-btn" class="btn btn-subtle btn-sm">Refresh</button>
       </div>
 
-      <div id="inbox-changes" class="subtab-panel active"></div>
+      <div id="inbox-changes" class="subtab-panel active">
+        <div id="inbox-changes-toolbar" class="toolbar" style="margin-top:0;">
+          <select id="inbox-ready-filter" aria-label="Filter by readiness">
+            <option value="all">All pending</option>
+            <option value="ready">Ready only</option>
+            <option value="blocked">Blocked by dependency</option>
+          </select>
+          <select id="inbox-op-filter" aria-label="Filter by operation">
+            <option value="">All ops</option>
+            <option value="ADD">ADD</option>
+            <option value="UPDATE">UPDATE</option>
+            <option value="MERGE">MERGE</option>
+            <option value="SUPERSEDE">SUPERSEDE</option>
+            <option value="CONTRADICT">CONTRADICT</option>
+            <option value="ARCHIVE">ARCHIVE</option>
+          </select>
+          <input id="inbox-search-filter" type="search" placeholder="Filter pending changes…" />
+          <div class="spacer"></div>
+          <span id="inbox-changes-summary" class="muted small mono"></span>
+          <button id="bulk-approve-btn" type="button" class="btn btn-primary btn-sm hidden">Approve Ready</button>
+        </div>
+        <div id="inbox-changes-list"></div>
+      </div>
       <div id="inbox-signals" class="subtab-panel hidden"></div>
       <div id="inbox-audit" class="subtab-panel hidden"></div>
       <div id="inbox-lint" class="subtab-panel hidden"></div>
@@ -278,7 +301,18 @@
               <input id="set-llm-max-tokens" type="number" step="256" min="256" max="32768" />
             </label>
           </div>
+          <div class="two-col">
+            <label class="field-label">Overall timeout (s)
+              <input id="set-llm-timeout" type="number" step="10" min="10" max="3600" />
+            </label>
+            <label class="field-label">Stream stall timeout (s)
+              <input id="set-llm-read-timeout" type="number" step="5" min="5" max="600" />
+            </label>
+          </div>
           <label class="facet checkbox-facet" style="margin-top:8px;">
+            <input id="set-llm-stream" type="checkbox" /> Stream responses (SSE keepalive &amp; fast stall detection)
+          </label>
+          <label class="facet checkbox-facet" style="margin-top:6px;">
             <input id="set-llm-thinking" type="checkbox" /> Enable thinking mode (slower; off recommended for Sleep JSON)
           </label>
         </div>
@@ -335,6 +369,22 @@
           </div>
           <label class="field-label">Min minutes between auto-sleeps
             <input id="set-auto-gap" type="number" min="1" max="1440" />
+          </label>
+        </div>
+
+        <div class="card">
+          <h3>Review Gate</h3>
+          <p class="muted small">Controls which high-confidence internal operations auto-apply vs wait in Inbox. SUPERSEDE, CONTRADICT, and ARCHIVE always require human review.</p>
+          <label class="field-label">Minimum auto-apply confidence (0.0 – 1.0)
+            <input id="set-review-min-conf" type="number" step="0.05" min="0" max="1" />
+          </label>
+          <div class="row-gap wrap" style="margin:8px 0;">
+            <label class="facet checkbox-facet"><input id="set-review-op-add" type="checkbox" /> Auto-apply ADD</label>
+            <label class="facet checkbox-facet"><input id="set-review-op-merge" type="checkbox" /> Auto-apply MERGE</label>
+            <label class="facet checkbox-facet"><input id="set-review-op-update" type="checkbox" /> Auto-apply UPDATE</label>
+          </div>
+          <label class="facet checkbox-facet" style="margin-top:6px;">
+            <input id="set-review-traces" type="checkbox" /> Require human review for session traces
           </label>
         </div>
 

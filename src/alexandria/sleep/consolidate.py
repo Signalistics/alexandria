@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import datetime
 import json
-from typing import TYPE_CHECKING
+import threading
+from typing import TYPE_CHECKING, Any
 
 from ..model import (
     ADMIN,
     Candidate,
     Change,
+    DistillMode,
     KnowledgeUnit,
     Op,
     SourceRef,
@@ -33,13 +35,28 @@ if TYPE_CHECKING:
 
 
 def _merge_sources(a: list[SourceRef], b: list[SourceRef]) -> list[SourceRef]:
-    seen = {(s.chunk_id or s.uri, s.quote) for s in a}
     out = list(a)
+    by_chunk: dict[str, int] = {}
+    seen_uri_quote: set[tuple[str, str]] = set()
+    for idx, s in enumerate(out):
+        if s.chunk_id:
+            by_chunk.setdefault(s.chunk_id, idx)
+        else:
+            seen_uri_quote.add((s.uri, s.quote))
     for s in b:
-        key = (s.chunk_id or s.uri, s.quote)
-        if key not in seen:
-            seen.add(key)
+        if s.chunk_id:
+            existing_idx = by_chunk.get(s.chunk_id)
+            if existing_idx is not None:
+                if len(s.quote) > len(out[existing_idx].quote):
+                    out[existing_idx] = s
+                continue
+            by_chunk[s.chunk_id] = len(out)
             out.append(s)
+        else:
+            key = (s.uri, s.quote)
+            if key not in seen_uri_quote:
+                seen_uri_quote.add(key)
+                out.append(s)
     return out
 
 
@@ -157,7 +174,7 @@ class Consolidator:
                 break
         return c
 
-    def decide(self, cand: Candidate) -> Change:
+    def decide(self, cand: Candidate, *, cancel_event: threading.Event | None = None) -> Change:
         related = self.related(cand)
         if not related:
             return self._change(Op.ADD, cand.to_unit(), cand, [], "nothing similar in distilled store", cand.confidence)
@@ -186,12 +203,16 @@ class Consolidator:
             ],
         }
         by_id = {u.id: u for u, _ in related}
+        llm_kw: dict[str, Any] = {}
+        if cancel_event is not None:
+            llm_kw["cancel_event"] = cancel_event
         out = self.app.llm.json(
             "strong",
             CONSOLIDATE_SYSTEM.format(name=self.app.cfg.name),
             json.dumps(payload, indent=1, ensure_ascii=False),
             consolidation_schema(list(by_id)),
             purpose="consolidate",
+            **llm_kw,
         )
         op = Op(out.op)
         targets = [by_id[t] for t in dict.fromkeys(out.target_ids) if t in by_id]
@@ -293,12 +314,23 @@ class Consolidator:
                     f"merging into {target.id} would drop {', '.join(dropped_list)}; kept separate. {rationale}",
                     conf,
                 )
+            cand_doc_ids = {s.doc_id for s in cand.sources if s.doc_id}
+            target_internal_doc_ids = {s.doc_id for s in target.sources if s.doc_id and s.trust == TrustLevel.INTERNAL}
+            is_same_internal_doc = (
+                bool(cand_doc_ids)
+                and cand.distill_mode == DistillMode.AUTO
+                and all(s.trust == TrustLevel.INTERNAL for s in cand.sources)
+                and cand_doc_ids.issubset(target_internal_doc_ids)
+            )
             shared_nodes, anc_overflow = shares_ancestry(self.app, cand, target, working=self.working)
             has_non_author_overlap = anc_overflow or any(not n.startswith("author:") for n in shared_nodes)
             has_untrusted_source = any(s.trust != TrustLevel.INTERNAL for s in cand.sources)
             is_non_independent = has_non_author_overlap or (has_untrusted_source and bool(shared_nodes))
+            # Multi-chunk refinement from the same internal AUTO document is not an echo-chamber attack:
+            # keep confidence unboosted, but avoid false-positive shared_ancestry review spam.
+            flag_shared_ancestry = is_non_independent and (anc_overflow or not is_same_internal_doc)
             merge_rationale = rationale
-            if is_non_independent:
+            if flag_shared_ancestry:
                 anc_preview = ", ".join(shared_nodes[:4])
                 merge_rationale = (
                     f"non-independent corroboration (shared ancestry: {anc_preview}); held for review. {rationale}"
@@ -326,7 +358,7 @@ class Consolidator:
                 }
             )
             chg = self._change(op, unit, cand, [target], merge_rationale, conf)
-            if is_non_independent:
+            if flag_shared_ancestry:
                 chg.shared_ancestry = True
             return chg
 

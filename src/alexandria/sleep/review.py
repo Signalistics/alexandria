@@ -7,9 +7,9 @@ between concurrent HTTP/CLI reviews and background wake/sleep cycles.
 from __future__ import annotations
 
 import collections
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ..errors import ReviewError, StaleChange
 from ..model import (
@@ -338,28 +338,152 @@ def clear_regression(app: App) -> None:
         conn.execute("DELETE FROM meta WHERE key=?", (REGRESSION_KEY,))
 
 
+def change_visible_to(
+    app: App,
+    change: Change,
+    groups: Sequence[str],
+    *,
+    units_cache: Mapping[str, KnowledgeUnit] | None = None,
+) -> bool:
+    """Return True iff `groups` may see the change's unit AND every targeted existing unit."""
+    if change.unit is not None and not acl_mod.visible(change.unit.acl, groups):
+        return False
+    if change.target_ids:
+        if units_cache is not None:
+            targets = {tid: units_cache[tid] for tid in change.target_ids if tid in units_cache}
+        else:
+            targets = app.index.units_by_id(change.target_ids)
+        for tid in change.target_ids:
+            t = targets.get(tid)
+            if t is not None and not acl_mod.visible(t.acl, groups):
+                return False
+    return True
+
+
+def approve_ready_changes(
+    app: App,
+    by: str,
+    *,
+    caller_groups: Sequence[str],
+    change_ids: Sequence[str] | None = None,
+    max_count: int = 100,
+    skip_quarantined: bool = True,
+    skip_contradict: bool = True,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Bulk-approve ready pending changes in oldest-first dependency order under a single lock & git commit."""
+    with app.lock():
+        if change_ids is not None:
+            requested = [cid for cid in dict.fromkeys(change_ids) if cid]
+            fetched = app.index.changes_by_id(requested)
+            candidates = [fetched[cid] for cid in requested if cid in fetched]
+        else:
+            candidates = app.index.list_changes(status=ChangeStatus.PENDING, limit=max(max_count * 4, 500), order="asc")
+
+        all_target_ids = {tid for c in candidates for tid in c.target_ids}
+        units_cache = app.index.units_by_id(all_target_ids) if all_target_ids else {}
+
+        approved_ids: list[str] = []
+        stale_ids: list[str] = []
+        skipped_ids: list[str] = []
+        all_paths: list[Path] = []
+        applied_this_pass: set[str] = set()
+
+        for change in candidates:
+            if len(approved_ids) >= max_count:
+                break
+            if change.status != ChangeStatus.PENDING:
+                skipped_ids.append(change.id)
+                continue
+            if not change_visible_to(app, change, caller_groups, units_cache=units_cache):
+                skipped_ids.append(change.id)
+                continue
+            if skip_quarantined and change.quarantine:
+                skipped_ids.append(change.id)
+                continue
+            if skip_contradict and change.op == Op.CONTRADICT and change_ids is None:
+                skipped_ids.append(change.id)
+                continue
+            if change.depends_on and change.depends_on not in applied_this_pass:
+                parent = app.index.get_change(change.depends_on)
+                if parent is None or parent.status != ChangeStatus.APPLIED:
+                    skipped_ids.append(change.id)
+                    continue
+
+            change.decided_by = by
+            change.note = note or "Bulk-approved"
+            try:
+                paths = apply_change(app, change)
+            except StaleChange as e:
+                change.status = ChangeStatus.STALE
+                change.note = str(e)
+                change.decided_at = utcnow()
+                app.index.save_change(change)
+                _mark_descendants_stale(app, change.id, f"depends on stale change {change.id}")
+                stale_ids.append(change.id)
+                continue
+
+            all_paths.extend(paths)
+            approved_ids.append(change.id)
+            applied_this_pass.add(change.id)
+
+        commit_sha: str | None = None
+        if all_paths:
+            unique_paths = list(dict.fromkeys(all_paths))
+            commit_sha = app.git_store.commit(
+                f"Bulk-approve {len(approved_ids)} change(s)\n\nApproved by {by}." + (f"\n\n{note}" if note else ""),
+                unique_paths,
+            )
+        return {
+            "approved": approved_ids,
+            "approved_count": len(approved_ids),
+            "stale": stale_ids,
+            "skipped": skipped_ids,
+            "commit": commit_sha,
+        }
+
+
 def describe_change(
     app: App,
     change: Change,
     *,
     caller_groups: Sequence[str] | None = None,
+    units_cache: Mapping[str, KnowledgeUnit] | None = None,
+    changes_cache: Mapping[str, Change] | None = None,
 ) -> dict[str, object]:
-    targets_map = app.index.units_by_id(change.target_ids) if change.target_ids else {}
+    if change.target_ids:
+        if units_cache is not None:
+            targets_map: Mapping[str, KnowledgeUnit] = units_cache
+        else:
+            targets_map = app.index.units_by_id(change.target_ids)
+    else:
+        targets_map = {}
     targets = [
         u
         for tid in change.target_ids
         if (u := targets_map.get(tid)) is not None and (caller_groups is None or acl_mod.visible(u.acl, caller_groups))
     ]
-    dep = app.index.get_change(change.depends_on) if change.depends_on else None
+    dep: Change | None = None
+    if change.depends_on:
+        if changes_cache is not None and change.depends_on in changes_cache:
+            dep = changes_cache[change.depends_on]
+        else:
+            dep = app.index.get_change(change.depends_on)
+    ready = (not change.depends_on) or (dep is not None and dep.status == ChangeStatus.APPLIED)
     if dep is not None and caller_groups is not None:
         if dep.unit is not None and not acl_mod.visible(dep.unit.acl, caller_groups):
             dep = None
         elif dep.target_ids:
-            dep_targets = app.index.units_by_id(dep.target_ids)
+            dep_targets = (
+                {tid: units_cache[tid] for tid in dep.target_ids if tid in units_cache}
+                if units_cache is not None
+                else app.index.units_by_id(dep.target_ids)
+            )
             if any(not acl_mod.visible(u.acl, caller_groups) for u in dep_targets.values()):
                 dep = None
     return {
         "change": change.model_dump(mode="json"),
         "targets": [t.model_dump(mode="json") for t in targets],
         "depends_on": dep.model_dump(mode="json") if dep is not None else None,
+        "ready": ready,
     }

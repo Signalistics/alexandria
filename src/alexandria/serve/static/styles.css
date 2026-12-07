@@ -76,6 +76,19 @@ body {
 .nav-tab.active { color: var(--text); background: var(--surface-2); border-color: var(--border); }
 
 .caller-pill { font-size: 12px; padding: 4px 8px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border); }
+.job-pill {
+  font-size: 12px;
+  font-family: var(--font-mono);
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(88, 184, 168, 0.5);
+  background: var(--teal-soft);
+  color: var(--teal);
+  cursor: pointer;
+}
+.job-pill:hover { filter: brightness(1.15); }
+.job-pill.paused { border-color: rgba(224, 164, 88, 0.5); background: var(--accent-soft); color: var(--accent); }
+.job-pill.abandoning { border-color: rgba(228, 108, 108, 0.5); background: var(--danger-soft); color: #ff9c9c; }
 
 /* Layout */
 .shell { max-width: 1280px; margin: 0 auto; padding: 20px; }

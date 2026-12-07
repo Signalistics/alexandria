@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import threading
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,6 +15,7 @@ import numpy as np
 from ..config import VectorStoreConfig
 from ..errors import ConfigError
 from ..model import ADMIN, EVERYONE, Chunk, KnowledgeUnit, UnitKind, UnitStatus
+from ..security.acl import visible
 from ..text import strip_invisible_and_marks
 from .embed import Vector
 from .index import Index
@@ -132,11 +135,31 @@ def _point_uuid(layer: str, item_id: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"alexandria:{layer}:{item_id}"))
 
 
+@dataclass
+class _VectorMatrixCache:
+    ids: list[str]
+    matrix: np.ndarray
+    dim: int
+    unique_acls: list[list[str]]
+    acl_ids: np.ndarray
+    subjects: list[str]
+    is_history: np.ndarray
+    # Chunk-specific fields
+    topics_single: list[str | None] | None = None
+    buckets: list[str] | None = None
+    # Unit-specific fields
+    topics_multi: list[frozenset[str]] | None = None
+    kinds: list[str] | None = None
+
+
 class SqliteVectorStore:
-    """In-process NumPy cosine similarity over float32 BLOBs stored in SQLite."""
+    """In-process NumPy cosine similarity over float32 BLOBs with generation-invalidated matrix cache."""
 
     def __init__(self, index: Index) -> None:
         self.index = index
+        self._cache_lock = threading.Lock()
+        self._chunk_cache: tuple[tuple[int, int], _VectorMatrixCache] | None = None
+        self._unit_cache: tuple[tuple[int, int], _VectorMatrixCache] | None = None
 
     def upsert(self, points: Sequence[VectorPoint]) -> None:
         chunk_pairs = [(pt.id, pt.vector) for pt in points if pt.layer == "chunk"]
@@ -150,10 +173,136 @@ class SqliteVectorStore:
         return None
 
     def reset(self) -> None:
+        with self._cache_lock:
+            self._chunk_cache = None
+            self._unit_cache = None
         return None
 
     def set_units_dirty(self, unit_ids: Sequence[str], dirty: bool = True) -> None:
         return None
+
+    def _build_cache(self, layer: Literal["chunk", "unit"]) -> _VectorMatrixCache:
+        rows = self.index.all_chunk_vectors_meta() if layer == "chunk" else self.index.all_unit_vectors_meta()
+        if not rows:
+            empty_mat = np.empty((0, 0), dtype=np.float32)
+            empty_i32 = np.empty(0, dtype=np.int32)
+            empty_bool = np.empty(0, dtype=np.bool_)
+            return _VectorMatrixCache(
+                ids=[],
+                matrix=empty_mat,
+                dim=0,
+                unique_acls=[],
+                acl_ids=empty_i32,
+                subjects=[],
+                is_history=empty_bool,
+                topics_single=[] if layer == "chunk" else None,
+                buckets=[] if layer == "chunk" else None,
+                topics_multi=[] if layer != "chunk" else None,
+                kinds=[] if layer != "chunk" else None,
+            )
+
+        ids: list[str] = []
+        blobs: list[bytes] = []
+        acl_index: dict[str, int] = {}
+        unique_acls: list[list[str]] = []
+        acl_ids_list: list[int] = []
+        subjects: list[str] = []
+        is_hist_list: list[bool] = []
+        topics_single: list[str | None] | None = [] if layer == "chunk" else None
+        buckets: list[str] | None = [] if layer == "chunk" else None
+        topics_multi: list[frozenset[str]] | None = [] if layer != "chunk" else None
+        kinds: list[str] | None = [] if layer != "chunk" else None
+        expected_nbytes = 0
+
+        for r in rows:
+            blob = r["embedding"]
+            if not blob:
+                continue
+            raw_bytes = bytes(blob)
+            if len(raw_bytes) == 0 or (len(raw_bytes) % 4) != 0:
+                continue
+            if expected_nbytes == 0:
+                expected_nbytes = len(raw_bytes)
+            elif len(raw_bytes) != expected_nbytes:
+                continue
+
+            acl_str = str(r["acl"])
+            aid = acl_index.get(acl_str)
+            if aid is None:
+                aid = len(unique_acls)
+                acl_index[acl_str] = aid
+                unique_acls.append(json.loads(acl_str))
+
+            ids.append(str(r["id"]))
+            blobs.append(raw_bytes)
+            acl_ids_list.append(aid)
+            subjects.append(str(r["subject"]))
+            if layer == "chunk":
+                sup = r["superseded_by"]
+                doc_st = r["doc_status"]
+                is_hist_list.append(bool(sup) or doc_st in ("superseded", "archived"))
+                if topics_single is not None and buckets is not None:
+                    topics_single.append(str(r["topic"]) if r["topic"] is not None else None)
+                    buckets.append(str(r["bucket"]))
+            else:
+                st = str(r["status"])
+                is_hist_list.append(st in ("superseded", "archived"))
+                if topics_multi is not None and kinds is not None:
+                    topics_multi.append(frozenset(json.loads(r["topics"])))
+                    kinds.append(str(r["kind"]))
+
+        if not blobs:
+            return _VectorMatrixCache(
+                ids=[],
+                matrix=np.empty((0, 0), dtype=np.float32),
+                dim=0,
+                unique_acls=[],
+                acl_ids=np.empty(0, dtype=np.int32),
+                subjects=[],
+                is_history=np.empty(0, dtype=np.bool_),
+                topics_single=topics_single,
+                buckets=buckets,
+                topics_multi=topics_multi,
+                kinds=kinds,
+            )
+
+        dim = expected_nbytes // 4
+        buf = b"".join(blobs)
+        matrix = np.frombuffer(buf, dtype=np.float32).reshape(len(blobs), dim).copy()
+        return _VectorMatrixCache(
+            ids=ids,
+            matrix=matrix,
+            dim=dim,
+            unique_acls=unique_acls,
+            acl_ids=np.asarray(acl_ids_list, dtype=np.int32),
+            subjects=subjects,
+            is_history=np.asarray(is_hist_list, dtype=np.bool_),
+            topics_single=topics_single,
+            buckets=buckets,
+            topics_multi=topics_multi,
+            kinds=kinds,
+        )
+
+    def _cache_key(self, layer: Literal["chunk", "unit"]) -> tuple[int, int]:
+        gen = self.index.chunk_vector_generation if layer == "chunk" else self.index.unit_vector_generation
+        return (gen, self.index.db_data_version())
+
+    def _get_cache(self, layer: Literal["chunk", "unit"]) -> _VectorMatrixCache:
+        key = self._cache_key(layer)
+        cur = self._chunk_cache if layer == "chunk" else self._unit_cache
+        if cur is not None and cur[0] == key:
+            return cur[1]
+        with self._cache_lock:
+            key = self._cache_key(layer)
+            cur = self._chunk_cache if layer == "chunk" else self._unit_cache
+            if cur is not None and cur[0] == key:
+                return cur[1]
+            built = self._build_cache(layer)
+            if layer == "chunk":
+                self._chunk_cache = (key, built)
+            else:
+                self._unit_cache = (key, built)
+            return built
 
     def search(
         self,
@@ -166,45 +315,69 @@ class SqliteVectorStore:
         filters: SearchFilters | None = None,
     ) -> list[VectorHit]:
         flt = filters or SearchFilters()
+        cache = self._get_cache(layer)
+        total = len(cache.ids)
+        if total == 0 or cache.dim != query_vector.shape[0]:
+            return []
+
+        allowed_acls = np.asarray([visible(acl, groups) for acl in cache.unique_acls], dtype=np.bool_)
+        if not allowed_acls.any():
+            return []
+        mask = allowed_acls[cache.acl_ids]
+
+        if not flt.include_history:
+            mask = mask & (~cache.is_history)
+        if flt.subject:
+            mask = mask & np.fromiter((s == flt.subject for s in cache.subjects), dtype=np.bool_, count=total)
         if layer == "chunk":
-            rows = self.index.chunk_vector_candidates(
-                groups,
-                subject=flt.subject,
-                topic=flt.topic,
-                bucket=flt.bucket,
-                include_history=flt.include_history,
-            )
+            if flt.topic and cache.topics_single is not None:
+                mask = mask & np.fromiter((t == flt.topic for t in cache.topics_single), dtype=np.bool_, count=total)
+            if flt.bucket and cache.buckets is not None:
+                mask = mask & np.fromiter((b == flt.bucket for b in cache.buckets), dtype=np.bool_, count=total)
         else:
-            rows = self.index.unit_vector_candidates(
-                groups,
-                layer=flt.layer,
-                subject=flt.subject,
-                topic=flt.topic,
-                kind=flt.kind,
-                include_history=flt.include_history,
-            )
-        if not rows:
+            if flt.layer == "briefs" and cache.kinds is not None:
+                mask = mask & np.fromiter((k == "brief" for k in cache.kinds), dtype=np.bool_, count=total)
+            if flt.kind and cache.kinds is not None:
+                mask = mask & np.fromiter((k == flt.kind for k in cache.kinds), dtype=np.bool_, count=total)
+            if flt.topic and cache.topics_multi is not None:
+                mask = mask & np.fromiter((flt.topic in ts for ts in cache.topics_multi), dtype=np.bool_, count=total)
+
+        eligible = int(mask.sum())
+        if eligible == 0:
             return []
-        mat = np.vstack([v for _, v in rows])
-        if mat.shape[1] != query_vector.shape[0]:
-            return []
-        ids = [item_id for item_id, _ in rows]
-        scores = mat @ query_vector
+
+        q = np.asarray(query_vector, dtype=np.float32)
+        if eligible == total:
+            scores = cache.matrix @ q
+            idx_map: np.ndarray | None = None
+        elif eligible * 2 < total:
+            idx_map = np.flatnonzero(mask)
+            scores = cache.matrix[idx_map] @ q
+        else:
+            scores = cache.matrix @ q
+            scores = np.where(mask, scores, -np.inf)
+            idx_map = None
+
         n = len(scores)
-        if limit < n:
-            top_idx = np.argpartition(-scores, limit)[:limit]
+        k = min(limit, eligible)
+        if k < n:
+            top_idx = np.argpartition(-scores, k - 1)[:k]
             order = top_idx[np.argsort(-scores[top_idx])]
         else:
             order = np.argsort(-scores)
+
         hits: list[VectorHit] = []
         best: float | None = None
-        for i in order:
-            sim = float(scores[i])
+        for pos in order:
+            sim = float(scores[pos])
+            if not np.isfinite(sim):
+                break
             if best is None:
                 best = sim
             if sim < min_similarity or (best > 0 and sim < best * 0.6):
                 break
-            hits.append(VectorHit(id=ids[i], layer=layer, similarity=sim))
+            orig_i = int(idx_map[pos]) if idx_map is not None else int(pos)
+            hits.append(VectorHit(id=cache.ids[orig_i], layer=layer, similarity=sim))
             if len(hits) >= limit:
                 break
         return hits

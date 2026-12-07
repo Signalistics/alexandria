@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -192,6 +193,7 @@ def ask(
     subject: str | None = None,
     include_history: bool = False,
     log: bool = True,
+    cancel_event: threading.Event | None = None,
 ) -> Answer:
     t0 = time.perf_counter()
     items, blocks, abstention = _gather_context_with_reason(
@@ -216,11 +218,15 @@ def ask(
         return ans
 
     user_prompt = "Context:\n\n" + "\n\n".join(blocks) + f"\n\nQuestion: {question}"
+    llm_kw: dict[str, Any] = {}
+    if cancel_event is not None:
+        llm_kw["cancel_event"] = cancel_event
     res = app.llm.text(
         "answer",
         ANSWER_SYSTEM.format(name=app.cfg.name),
         user_prompt,
         purpose="answer",
+        **llm_kw,
     )
     cited_nums = sorted({int(m) for m in _CITE.findall(res.text) if 0 < int(m) <= len(items)})
     answered = not res.text.lower().lstrip().startswith("i don't know")

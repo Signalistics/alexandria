@@ -8,15 +8,16 @@ from __future__ import annotations
 import collections
 import datetime
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from ..errors import LLMError
+from ..errors import LLMCancelled, LLMError
 from ..llm.router import is_outage
 from ..model import KnowledgeUnit, SourceRef, UnitKind, UnitStatus, sha256, utcnow
 from .prompts import BRIEF_SYSTEM, BriefOut
 
 if TYPE_CHECKING:
     from ..app import App
+    from ..jobs import JobControl
 
 PROMOTED_KEY = "context_promoted"
 _NON_BRIEF = [k.value for k in UnitKind if k != UnitKind.BRIEF]
@@ -52,7 +53,12 @@ def _archive_brief(app: App, brief: KnowledgeUnit) -> None:
     )
 
 
-def refresh_briefs(app: App, subjects: set[str]) -> tuple[list[KnowledgeUnit], int]:
+def refresh_briefs(
+    app: App,
+    subjects: set[str],
+    *,
+    control: JobControl | None = None,
+) -> tuple[list[KnowledgeUnit], int]:
     """Rebuild subject overview briefs (`topic=''`) and per-topic briefs without mixing ACLs.
 
     Returns `(written_briefs, archived_count)` so callers commit even when briefs are only archived.
@@ -60,7 +66,10 @@ def refresh_briefs(app: App, subjects: set[str]) -> tuple[list[KnowledgeUnit], i
     written: list[KnowledgeUnit] = []
     archived = 0
     cfg = app.cfg.sleep
+    cancel_ev = control.abort_event if control is not None else None
     for subject in sorted(subjects):
+        if control is not None:
+            control.check_pause_or_abort()
         if len(written) >= cfg.max_briefs_per_run:
             break
         all_units = app.index.list_units(
@@ -88,23 +97,30 @@ def refresh_briefs(app: App, subjects: set[str]) -> tuple[list[KnowledgeUnit], i
         valid_ids = {brief_id(subject, topic, acl_key) for (topic, acl_key) in buckets}
         for existing_brief in existing_briefs.values():
             if existing_brief.status == UnitStatus.ACTIVE and existing_brief.id not in valid_ids:
-                _archive_brief(app, existing_brief)
+                with app.lock():
+                    _archive_brief(app, existing_brief)
                 archived += 1
 
         for (topic, acl_key), units in sorted(buckets.items()):
+            if control is not None:
+                control.check_pause_or_abort()
             if len(written) >= cfg.max_briefs_per_run:
                 break
             bid = brief_id(subject, topic, acl_key)
             existing = existing_briefs.get(bid)
             if len(units) < cfg.brief_min_units:
                 if existing is not None and existing.status == UnitStatus.ACTIVE:
-                    _archive_brief(app, existing)
+                    with app.lock():
+                        _archive_brief(app, existing)
                     archived += 1
                 continue
 
             units_sorted = sorted(units, key=lambda u: u.id)
             listing = "\n\n".join(f"[{u.id}] ({u.kind.value}) {u.title}\n{u.body}" for u in units_sorted)
             label = f"{subject} / {topic}" if topic else subject
+            llm_kw: dict[str, Any] = {}
+            if cancel_ev is not None:
+                llm_kw["cancel_event"] = cancel_ev
             try:
                 out = app.llm.json(
                     "fast",
@@ -112,7 +128,10 @@ def refresh_briefs(app: App, subjects: set[str]) -> tuple[list[KnowledgeUnit], i
                     f"Subject/Topic: {label}\n\nUnits:\n\n{listing}",
                     BriefOut,
                     purpose="brief",
+                    **llm_kw,
                 )
+            except LLMCancelled:
+                raise
             except LLMError as e:
                 if is_outage(e):
                     raise
@@ -143,7 +162,8 @@ def refresh_briefs(app: App, subjects: set[str]) -> tuple[list[KnowledgeUnit], i
                 updated_at=now,
                 generated_by=app.llm.model_id("fast", "brief"),
             )
-            app.save_unit(unit)
+            with app.lock():
+                app.save_unit(unit)
             written.append(unit)
     return written, archived
 

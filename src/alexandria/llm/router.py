@@ -49,6 +49,8 @@ class LLM(Protocol):
         purpose: str,
         cache: bool = True,
         max_tokens: int | None = None,
+        retry_on_read_timeout: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> T: ...
 
     def text(
@@ -60,6 +62,8 @@ class LLM(Protocol):
         purpose: str,
         cache: bool = False,
         max_tokens: int | None = None,
+        retry_on_read_timeout: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> TextResult: ...
 
     def model_id(self, role: str, purpose: str) -> str: ...
@@ -291,12 +295,25 @@ class LLMRouter:
         self.transport = transport
         self._endpoints: dict[str, Endpoint] = {}
         self._ep_lock = threading.Lock()
+        self._active_calls = 0
+        self._close_pending = False
+
+    def _close_endpoints_unlocked(self) -> None:
+        for ep in self._endpoints.values():
+            ep.client.close()
+        self._endpoints.clear()
 
     def close(self) -> None:
         with self._ep_lock:
-            for ep in self._endpoints.values():
-                ep.client.close()
-            self._endpoints.clear()
+            self._close_pending = True
+            self._close_endpoints_unlocked()
+
+    def retire(self) -> None:
+        """Close HTTP clients once all in-flight requests drain (safe during live config reload)."""
+        with self._ep_lock:
+            self._close_pending = True
+            if self._active_calls == 0:
+                self._close_endpoints_unlocked()
 
     def ref(self, role: str, purpose: str) -> ModelRef:
         return self.cfg.resolve_model(role, purpose)
@@ -327,6 +344,35 @@ class LLMRouter:
         return min(30.0, base * (2**attempt))
 
     def _chat(
+        self,
+        ep: Endpoint,
+        model: str,
+        messages: list[dict[str, str]],
+        schema: dict[str, Any] | None,
+        max_tokens: int | None,
+        *,
+        retry_on_read_timeout: bool = True,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[str, dict[str, Any], int]:
+        with self._ep_lock:
+            self._active_calls += 1
+        try:
+            return self._chat_loop(
+                ep,
+                model,
+                messages,
+                schema,
+                max_tokens,
+                retry_on_read_timeout=retry_on_read_timeout,
+                cancel_event=cancel_event,
+            )
+        finally:
+            with self._ep_lock:
+                self._active_calls = max(0, self._active_calls - 1)
+                if self._close_pending and self._active_calls == 0:
+                    self._close_endpoints_unlocked()
+
+    def _chat_loop(
         self,
         ep: Endpoint,
         model: str,

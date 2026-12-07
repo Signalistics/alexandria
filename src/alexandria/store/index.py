@@ -333,12 +333,30 @@ class Index:
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._chunk_vec_gen = 0
+        self._unit_vec_gen = 0
+        self._conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
         self._conn.commit()
+
+    @property
+    def chunk_vector_generation(self) -> int:
+        return self._chunk_vec_gen
+
+    @property
+    def unit_vector_generation(self) -> int:
+        return self._unit_vec_gen
+
+    def db_data_version(self) -> int:
+        """SQLite PRAGMA data_version increments whenever another process commits to the DB."""
+        with self._lock:
+            row = self._conn.execute("PRAGMA data_version").fetchone()
+            return int(row[0]) if row else 0
 
     def close(self) -> None:
         with self._lock:
@@ -450,6 +468,7 @@ class Index:
                 "UPDATE chunks SET distill_mode=? WHERE doc_id=?",
                 (doc.distill_mode.value, doc.id),
             )
+            self._chunk_vec_gen += 1
             return True
 
     def upsert_document(self, doc: RawDocument) -> None:
@@ -528,6 +547,7 @@ class Index:
             chunk_ids = self._delete_doc_chunks_tx(conn, doc_id)
             conn.execute("DELETE FROM doc_links WHERE source_doc_id=?", (doc_id,))
             conn.execute("UPDATE documents SET deleted=1 WHERE id=?", (doc_id,))
+            self._chunk_vec_gen += 1
             return chunk_ids
 
     def replace_doc_chunks(
@@ -585,11 +605,13 @@ class Index:
                         "INSERT INTO chunks_fts_raw(rowid, doc_title, section, text) VALUES(?,?,?,?)",
                         (rowid, ch.doc_title, ch.section or "", ch.text),
                     )
+            self._chunk_vec_gen += 1
             return old_ids
 
     def update_chunk_embedding(self, chunk_id: str, vec: Vector) -> None:
         with self.tx() as conn:
             conn.execute("UPDATE chunks SET embedding=? WHERE id=?", (_vec_to_blob(vec), chunk_id))
+            self._chunk_vec_gen += 1
 
     def update_chunk_embeddings(self, pairs: Sequence[tuple[str, Vector]]) -> None:
         if not pairs:
@@ -599,6 +621,7 @@ class Index:
                 "UPDATE chunks SET embedding=? WHERE id=?",
                 [(_vec_to_blob(vec), cid) for cid, vec in pairs],
             )
+            self._chunk_vec_gen += 1
 
     def get_document(self, doc_id: str, *, include_traces: bool = False) -> RawDocument | None:
         sql = "SELECT * FROM documents WHERE id=? AND deleted=0"
@@ -834,6 +857,28 @@ class Index:
                     break
             return out
 
+    def all_chunk_vectors_meta(self) -> list[sqlite3.Row]:
+        """Return all non-trace embedded chunk metadata + raw float32 BLOBs for in-memory vector caching."""
+        with self._lock:
+            return self._conn.execute(
+                """
+                SELECT id, acl, subject, topic, bucket, doc_status, superseded_by, embedding
+                FROM chunks
+                WHERE embedding IS NOT NULL AND connector != 'traces'
+                """
+            ).fetchall()
+
+    def all_unit_vectors_meta(self) -> list[sqlite3.Row]:
+        """Return all non-draft embedded unit metadata + raw float32 BLOBs for in-memory vector caching."""
+        with self._lock:
+            return self._conn.execute(
+                """
+                SELECT id, acl, subject, topics, kind, status, embedding
+                FROM units
+                WHERE embedding IS NOT NULL AND status != 'draft'
+                """
+            ).fetchall()
+
     def chunk_vector_candidates(
         self,
         groups: Sequence[str],
@@ -1001,10 +1046,12 @@ class Index:
                     "INSERT INTO unit_dependencies(unit_id, depends_on_id) VALUES (?,?)",
                     [(unit.id, dep) for dep in deps],
                 )
+            self._unit_vec_gen += 1
 
     def update_unit_embedding(self, unit_id: str, vec: Vector) -> None:
         with self.tx() as conn:
             conn.execute("UPDATE units SET embedding=? WHERE id=?", (_vec_to_blob(vec), unit_id))
+            self._unit_vec_gen += 1
 
     def update_unit_embeddings(self, pairs: Sequence[tuple[str, Vector]]) -> None:
         if not pairs:
@@ -1014,6 +1061,7 @@ class Index:
                 "UPDATE units SET embedding=? WHERE id=?",
                 [(_vec_to_blob(vec), uid) for uid, vec in pairs],
             )
+            self._unit_vec_gen += 1
 
     def delete_unit(self, unit_id: str) -> None:
         with self.tx() as conn:
@@ -1025,6 +1073,7 @@ class Index:
             conn.execute("DELETE FROM unit_citations WHERE unit_id=?", (unit_id,))
             conn.execute("DELETE FROM unit_dependencies WHERE unit_id=? OR depends_on_id=?", (unit_id, unit_id))
             conn.execute("UPDATE probes SET active=0 WHERE unit_id=?", (unit_id,))
+            self._unit_vec_gen += 1
 
     def get_unit(self, unit_id: str) -> KnowledgeUnit | None:
         with self._lock:
@@ -1148,6 +1197,8 @@ class Index:
                     (u.model_dump_json(), uid),
                 )
                 marked.append(uid)
+            if marked:
+                self._unit_vec_gen += 1
             return marked
 
     def set_unit_dirty_reason(self, unit_id: str, reason: str | None) -> None:
@@ -1540,6 +1591,7 @@ class Index:
             u.dirty = False
             u.dirty_reason = None
             conn.execute("UPDATE units SET dirty=0, data=? WHERE id=?", (u.model_dump_json(), unit_id))
+            self._unit_vec_gen += 1
 
     def save_change(self, change: Change) -> None:
         with self.tx() as conn:
@@ -1574,6 +1626,8 @@ class Index:
         status: ChangeStatus | None = None,
         since: datetime | None = None,
         limit: int = 100,
+        offset: int = 0,
+        order: str = "desc",
     ) -> list[Change]:
         sql = "SELECT data FROM changes WHERE 1=1"
         params: list[Any] = []
@@ -1583,11 +1637,33 @@ class Index:
         if since is not None:
             sql += " AND created_at >= ?"
             params.append(since.isoformat())
-        sql += " ORDER BY created_at DESC LIMIT ?"
-        params.append(limit)
+        direction = "ASC" if order.lower() == "asc" else "DESC"
+        sql += f" ORDER BY created_at {direction}, rowid {direction} LIMIT ? OFFSET ?"
+        params.extend([limit, max(0, offset)])
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             return [Change.model_validate_json(r["data"]) for r in rows]
+
+    def changes_by_id(self, ids: Iterable[str]) -> dict[str, Change]:
+        out: dict[str, Change] = {}
+        with self._lock:
+            for batch in _in_chunks(ids):
+                placeholders = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"SELECT id, data FROM changes WHERE id IN ({placeholders})",  # noqa: S608
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    out[str(r["id"])] = Change.model_validate_json(r["data"])
+        return out
+
+    def count_changes(self, *, status: ChangeStatus | None = None) -> int:
+        with self._lock:
+            if status is not None:
+                row = self._conn.execute("SELECT COUNT(*) FROM changes WHERE status=?", (status.value,)).fetchone()
+            else:
+                row = self._conn.execute("SELECT COUNT(*) FROM changes").fetchone()
+            return int(row[0])
 
     def dependent_changes(self, parent_id: str) -> list[Change]:
         with self._lock:
@@ -1609,6 +1685,15 @@ class Index:
                 "UPDATE sleep_runs SET finished_at=?, status=?, stats=? WHERE id=?",
                 (utcnow().isoformat(), status, json.dumps(stats, default=str), run_id),
             )
+
+    def mark_orphaned_sleep_runs(self) -> int:
+        """Mark any leftover `running` sleep_runs from a prior crash/restart as `interrupted`."""
+        with self.tx() as conn:
+            cur = conn.execute(
+                "UPDATE sleep_runs SET finished_at=?, status='interrupted' WHERE status='running'",
+                (utcnow().isoformat(),),
+            )
+            return int(cur.rowcount)
 
     def last_sleep_run(self) -> dict[str, Any] | None:
         runs = self.recent_sleep_runs(limit=1)

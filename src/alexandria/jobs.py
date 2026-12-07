@@ -84,6 +84,7 @@ class JobControl:
         applied: int | None = None,
         pending: int | None = None,
         wave: int | None = None,
+        deferred_chunks: int | None = None,
     ) -> None:
         self._manager._update_progress(
             stage=stage,
@@ -95,6 +96,7 @@ class JobControl:
             applied=applied,
             pending=pending,
             wave=wave,
+            deferred_chunks=deferred_chunks,
         )
 
     def add_chunks_done(self, delta: int, *, applied_delta: int = 0, pending_delta: int = 0) -> None:
@@ -114,6 +116,8 @@ class _JobRecord:
     batches_total: int = 0
     applied: int = 0
     pending: int = 0
+    deferred_chunks: int = 0
+    started_mono: float | None = None
     started_at: str | None = None
     updated_at: str | None = None
     finished_at: str | None = None
@@ -169,6 +173,7 @@ class JobManager:
         applied: int | None = None,
         pending: int | None = None,
         wave: int | None = None,
+        deferred_chunks: int | None = None,
     ) -> None:
         with self._lock:
             if stage is not None:
@@ -189,6 +194,8 @@ class JobManager:
                 self._rec.pending = pending
             if wave is not None:
                 self._rec.wave = wave
+            if deferred_chunks is not None:
+                self._rec.deferred_chunks = deferred_chunks
             self._rec.updated_at = utcnow().isoformat()
 
     def _add_progress(self, chunks_delta: int, *, applied_delta: int = 0, pending_delta: int = 0) -> None:
@@ -198,37 +205,55 @@ class JobManager:
             self._rec.pending += pending_delta
             self._rec.updated_at = utcnow().isoformat()
 
+    def _build_snapshot_unlocked(self, remaining: int) -> dict[str, Any]:
+        r = self._rec
+        pct = 0.0
+        if r.chunks_total > 0:
+            pct = min(100.0, round((r.chunks_done / r.chunks_total) * 100.0, 1))
+        elif r.state == "idle" and r.last_status == "ok":
+            pct = 100.0
+        elapsed_s: float | None = None
+        chunks_per_min: float | None = None
+        eta_seconds: int | None = None
+        if r.started_mono is not None and r.state in ("running", "paused", "abandoning"):
+            elapsed_s = max(0.0, time.monotonic() - r.started_mono)
+            if r.chunks_done > 0 and elapsed_s >= 2.0:
+                rate_per_s = r.chunks_done / elapsed_s
+                chunks_per_min = round(rate_per_s * 60.0, 1)
+                rem_target = max(0, r.chunks_total - r.chunks_done)
+                if rem_target > 0 and rate_per_s > 0:
+                    eta_seconds = int(round(rem_target / rate_per_s))
+        return {
+            "state": r.state,
+            "kind": r.kind,
+            "stage": r.stage,
+            "message": r.message,
+            "wave": r.wave,
+            "chunks_done": r.chunks_done,
+            "chunks_total": r.chunks_total,
+            "batches_done": r.batches_done,
+            "batches_total": r.batches_total,
+            "applied": r.applied,
+            "pending": r.pending,
+            "deferred_chunks": r.deferred_chunks,
+            "remaining_unconsolidated": remaining,
+            "percent": pct,
+            "elapsed_seconds": int(round(elapsed_s)) if elapsed_s is not None else None,
+            "chunks_per_min": chunks_per_min,
+            "eta_seconds": eta_seconds,
+            "started_at": r.started_at,
+            "updated_at": r.updated_at,
+            "finished_at": r.finished_at,
+            "last_status": r.last_status,
+            "last_error": r.last_error,
+            "last_summary": r.last_summary,
+            "pause_requested": bool(self._control and self._control.is_paused),
+        }
+
     def snapshot(self) -> dict[str, Any]:
         remaining = self.app.index.count_unconsolidated_chunks()
         with self._lock:
-            r = self._rec
-            pct = 0.0
-            if r.chunks_total > 0:
-                pct = min(100.0, round((r.chunks_done / r.chunks_total) * 100.0, 1))
-            elif r.state == "idle" and r.last_status == "ok":
-                pct = 100.0
-            return {
-                "state": r.state,
-                "kind": r.kind,
-                "stage": r.stage,
-                "message": r.message,
-                "wave": r.wave,
-                "chunks_done": r.chunks_done,
-                "chunks_total": r.chunks_total,
-                "batches_done": r.batches_done,
-                "batches_total": r.batches_total,
-                "applied": r.applied,
-                "pending": r.pending,
-                "remaining_unconsolidated": remaining,
-                "percent": pct,
-                "started_at": r.started_at,
-                "updated_at": r.updated_at,
-                "finished_at": r.finished_at,
-                "last_status": r.last_status,
-                "last_error": r.last_error,
-                "last_summary": r.last_summary,
-                "pause_requested": bool(self._control and self._control.is_paused),
-            }
+            return self._build_snapshot_unlocked(remaining)
 
     def start_or_resume(
         self,
@@ -246,9 +271,9 @@ class JobManager:
                 self._rec.state = "running"
                 self._rec.message = "Resuming…"
                 self._rec.updated_at = utcnow().isoformat()
-                return self._snapshot_unlocked()
+                return self._build_snapshot_unlocked(self.app.index.count_unconsolidated_chunks())
             if self._rec.state in ("running", "abandoning"):
-                return self._snapshot_unlocked()
+                return self._build_snapshot_unlocked(self.app.index.count_unconsolidated_chunks())
 
             now = utcnow().isoformat()
             ctrl = JobControl(self)
@@ -269,6 +294,7 @@ class JobManager:
                 wave=1 if mode in ("catchup", "sleep") else 0,
                 chunks_done=0,
                 chunks_total=initial_total,
+                started_mono=time.monotonic(),
                 started_at=now,
                 updated_at=now,
             )
@@ -281,34 +307,7 @@ class JobManager:
             )
             self._thread = t
             t.start()
-            return self._snapshot_unlocked()
-
-    def _snapshot_unlocked(self) -> dict[str, Any]:
-        remaining = self.app.index.count_unconsolidated_chunks()
-        r = self._rec
-        pct = min(100.0, round((r.chunks_done / r.chunks_total) * 100.0, 1)) if r.chunks_total > 0 else 0.0
-        return {
-            "state": r.state,
-            "kind": r.kind,
-            "stage": r.stage,
-            "message": r.message,
-            "wave": r.wave,
-            "chunks_done": r.chunks_done,
-            "chunks_total": r.chunks_total,
-            "batches_done": r.batches_done,
-            "batches_total": r.batches_total,
-            "applied": r.applied,
-            "pending": r.pending,
-            "remaining_unconsolidated": remaining,
-            "percent": pct,
-            "started_at": r.started_at,
-            "updated_at": r.updated_at,
-            "finished_at": r.finished_at,
-            "last_status": r.last_status,
-            "last_error": r.last_error,
-            "last_summary": r.last_summary,
-            "pause_requested": bool(self._control and self._control.is_paused),
-        }
+            return self._build_snapshot_unlocked(uncons)
 
     def pause(self) -> dict[str, Any]:
         """Request a clean pause at the next batch boundary (resumable with Start)."""
@@ -436,6 +435,7 @@ class JobManager:
                     total_errors.extend(rep.errors)
                     if rep.failed_chunks:
                         deferred_chunks.update(rep.failed_chunks)
+                        ctrl.report(deferred_chunks=len(deferred_chunks))
                     if rep.chunks_read == 0 and rep.chunks_skipped == 0 and not rep.failed_chunks:
                         break
                     # Brief yield so HTTP readers/writers & lock waiters stay responsive between waves.

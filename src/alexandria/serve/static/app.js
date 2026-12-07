@@ -11,6 +11,11 @@
     docsCache: [],
     unitsCache: [],
     inboxData: null,
+    lintLoaded: false,
+    pendingItems: [],
+    pendingTotal: 0,
+    readyCount: 0,
+    pendingLimit: 100,
     factoryData: null,
     jobState: null,
     jobPollTimer: null,
@@ -177,6 +182,9 @@
     if (isReviewer()) {
       loadInboxBadge();
     }
+    if (isAdmin()) {
+      apiFetch("/api/jobs/current").then(renderJobControl).catch(() => {});
+    }
   }
 
   async function loadSubjects() {
@@ -196,9 +204,9 @@
 
   async function loadInboxBadge() {
     try {
-      const data = await apiFetch("/api/inbox");
-      state.inboxData = data;
-      const count = (data.pending_changes || []).length + (data.flags || []).length;
+      const data = await apiFetch("/api/inbox?include_lint=false&include_auto_applied=false&limit=1");
+      const pendingTotal = data.pending_total ?? (data.pending_changes || []).length;
+      const count = pendingTotal + (data.flags || []).length;
       const badge = $("inbox-badge");
       badge.textContent = String(count);
       badge.classList.toggle("hidden", count === 0);
@@ -230,6 +238,9 @@
     state.activeSubtab = name;
     document.querySelectorAll(".subtab").forEach((b) => b.classList.toggle("active", b.dataset.subtab === name));
     document.querySelectorAll(".subtab-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `inbox-${name}`));
+    if (name === "lint" && !state.lintLoaded) {
+      loadInboxLint();
+    }
   }
 
   /* ---- Tab 1: Ask & Search ---- */
@@ -335,47 +346,114 @@
 
   /* ---- Tab 2: Inbox ---- */
 
-  async function loadInbox() {
+  function updateInboxCounters() {
+    const flagsLen = (state.inboxData?.flags || []).length;
+    const gapsLen = (state.inboxData?.gaps || []).length;
+    const auditLen = (state.inboxData?.auto_applied || []).length;
+    const lintCnt = state.inboxData?.lint_count ?? (state.inboxData?.lint_issues || []).length;
+
+    $("cnt-changes").textContent = String(state.pendingTotal);
+    $("cnt-signals").textContent = String(flagsLen + gapsLen);
+    $("cnt-audit").textContent = String(auditLen);
+    $("cnt-lint").textContent = String(lintCnt);
+
+    const badgeCount = state.pendingTotal + flagsLen;
+    $("inbox-badge").textContent = String(badgeCount);
+    $("inbox-badge").classList.toggle("hidden", badgeCount === 0);
+
+    const summaryEl = $("inbox-changes-summary");
+    if (summaryEl) {
+      summaryEl.textContent =
+        state.pendingTotal > 0
+          ? `Showing ${state.pendingItems.length} of ${state.pendingTotal} (${state.readyCount} ready)`
+          : "0 pending";
+    }
+    const bulkBtn = $("bulk-approve-btn");
+    if (bulkBtn) {
+      const bulkCap = Math.min(state.readyCount, 100);
+      bulkBtn.textContent = state.readyCount > 100 ? `Approve Next 100 Ready` : `Approve Ready (${bulkCap})`;
+      bulkBtn.classList.toggle("hidden", state.readyCount === 0);
+      bulkBtn.disabled = state.readyCount === 0;
+    }
+  }
+
+  async function loadInbox(opts = {}) {
     if (!isReviewer()) return;
+    const limit = opts.limit || state.pendingLimit || 100;
+    state.pendingLimit = limit;
     try {
-      const inbox = await apiFetch("/api/inbox");
+      const inbox = await apiFetch(`/api/inbox?include_lint=false&limit=${encodeURIComponent(limit)}`);
       state.inboxData = inbox;
+      state.pendingItems = inbox.pending_changes || [];
+      state.pendingTotal = inbox.pending_total ?? state.pendingItems.length;
+      state.readyCount = inbox.ready_count ?? state.pendingItems.filter((e) => e.ready !== false).length;
 
-      const changes = inbox.pending_changes || [];
-      const flags = inbox.flags || [];
-      const gaps = inbox.gaps || [];
-      const lint = inbox.lint_issues || [];
-      const audit = inbox.auto_applied || [];
-
-      $("cnt-changes").textContent = String(changes.length);
-      $("cnt-signals").textContent = String(flags.length + gaps.length);
-      $("cnt-audit").textContent = String(audit.length);
-      $("cnt-lint").textContent = String(lint.length);
-
-      const badgeCount = changes.length + flags.length;
-      $("inbox-badge").textContent = String(badgeCount);
-      $("inbox-badge").classList.toggle("hidden", badgeCount === 0);
-
-      renderPendingChanges(changes);
-      renderSignals(flags, gaps);
-      renderAudit(audit);
-      renderLint(lint);
+      updateInboxCounters();
+      renderPendingChanges();
+      renderSignals(inbox.flags || [], inbox.gaps || []);
+      renderAudit(inbox.auto_applied || []);
+      if (state.activeSubtab === "lint") {
+        loadInboxLint();
+      } else {
+        state.lintLoaded = false;
+      }
     } catch (e) {
       showToast(`Inbox load failed: ${e.message}`);
     }
   }
 
-  function renderPendingChanges(items) {
-    const box = $("inbox-changes");
-    if (!items.length) {
+  async function loadInboxLint() {
+    if (!isReviewer()) return;
+    const box = $("inbox-lint");
+    box.innerHTML = '<div class="card muted">Loading vault health…</div>';
+    try {
+      const data = await apiFetch("/api/lint");
+      state.lintLoaded = true;
+      if (state.inboxData) {
+        state.inboxData.lint_count = data.total ?? (data.issues || []).length;
+        state.inboxData.lint_issues = data.issues || [];
+      }
+      $("cnt-lint").textContent = String(data.total ?? (data.issues || []).length);
+      renderLint(data.issues || []);
+    } catch (e) {
+      box.innerHTML = `<div class="error-banner">${esc(e.message)}</div>`;
+    }
+  }
+
+  function renderPendingChanges() {
+    const box = $("inbox-changes-list") || $("inbox-changes");
+    const readyFilter = $("inbox-ready-filter")?.value || "all";
+    const opFilter = $("inbox-op-filter")?.value || "";
+    const term = ($("inbox-search-filter")?.value || "").trim().toLowerCase();
+
+    const items = state.pendingItems.filter((entry) => {
+      const c = entry.change;
+      const u = c.unit || {};
+      const isReady = entry.ready !== false;
+      if (readyFilter === "ready" && !isReady) return false;
+      if (readyFilter === "blocked" && isReady) return false;
+      if (opFilter && c.op !== opFilter) return false;
+      if (term) {
+        const hay = `${c.id} ${c.op} ${c.rationale || ""} ${u.title || ""} ${u.body || ""} ${u.subject || ""}`.toLowerCase();
+        if (!hay.includes(term)) return false;
+      }
+      return true;
+    });
+
+    if (!state.pendingItems.length) {
       box.innerHTML = '<div class="card muted">Review inbox is clear — no pending changes.</div>';
       return;
     }
-    box.innerHTML = items
+    if (!items.length) {
+      box.innerHTML = '<div class="card muted">No pending changes match the current filter.</div>';
+      return;
+    }
+    const cardsHtml = items
       .map((entry) => {
         const c = entry.change;
         const u = c.unit || {};
         const targets = entry.targets || [];
+        const isReady = entry.ready !== false;
         const hasTrace = (u.sources || []).some((s) => s.trust === "trace" || s.connector === "traces");
         const badges = [
           badgeHtml(c.op, "badge-accent"),
@@ -385,7 +463,9 @@
         ];
         if (c.quarantine) badges.push(badgeHtml("quarantined", "badge-danger"));
         if (c.shared_ancestry) badges.push(badgeHtml("shared ancestry", "badge-danger"));
-        if (c.depends_on) badges.push(badgeHtml(`depends on ${c.depends_on}`));
+        if (c.depends_on) {
+          badges.push(badgeHtml(isReady ? `after ${c.depends_on}` : `blocked by ${c.depends_on}`, isReady ? "" : "badge-danger"));
+        }
 
         const diffHtml = targets.length
           ? `<div class="diff-grid">
@@ -404,7 +484,7 @@
           .join("");
 
         return `
-          <div class="card" data-change-id="${esc(c.id)}">
+          <div class="card" data-change-id="${esc(c.id)}" data-ready="${isReady ? "1" : "0"}">
             <div class="card-header">
               <div class="badge-row">${badges.join("")}</div>
               <span class="muted mono small">${esc(c.id)}</span>
@@ -420,13 +500,23 @@
               ${hasTrace ? '<label class="facet checkbox-facet"><input type="checkbox" class="edit-chg-redact" /> Redact trace quotes on approval</label>' : ""}
             </details>
             <div class="row-gap" style="margin-top:10px;">
-              <button class="btn btn-primary btn-sm approve-chg-btn" data-id="${esc(c.id)}">Approve</button>
+              <button class="btn btn-primary btn-sm approve-chg-btn" data-id="${esc(c.id)}"${isReady ? "" : ` disabled title="Approve ${esc(c.depends_on)} first"`}>Approve</button>
               <button class="btn btn-danger btn-sm reject-chg-btn" data-id="${esc(c.id)}">Reject</button>
             </div>
           </div>
         `;
       })
       .join("");
+
+    const moreHtml =
+      state.pendingItems.length < state.pendingTotal
+        ? `<div class="card" style="text-align:center;">
+             <button type="button" id="inbox-load-more-btn" class="btn btn-subtle btn-sm">
+               Load more (${state.pendingTotal - state.pendingItems.length} remaining)
+             </button>
+           </div>`
+        : "";
+    box.innerHTML = cardsHtml + moreHtml;
   }
 
   function renderSignals(flags, gaps) {
@@ -755,6 +845,15 @@
 
   /* ---- Job Control Cluster (Pause / Resume / Abandon / Live Progress) ---- */
 
+  function formatEta(seconds) {
+    if (seconds == null || seconds <= 0) return "";
+    const h = Math.floor(seconds / 3600);
+    const m = Math.floor((seconds % 3600) / 60);
+    if (h > 0) return `~${h}h ${m}m left`;
+    if (m > 0) return `~${m}m left`;
+    return `<1m left`;
+  }
+
   function renderJobControl(job) {
     if (!job || !isAdmin()) return;
     const prevState = state.jobState ? state.jobState.state : null;
@@ -762,6 +861,23 @@
     state.jobState = job;
 
     const st = job.state || "idle";
+    const pct = Math.max(0, Math.min(100, Number(job.percent || 0)));
+    const etaStr = formatEta(job.eta_seconds);
+
+    const pill = $("topbar-job-pill");
+    if (pill) {
+      if (st === "running" || st === "paused" || st === "abandoning") {
+        const icon = st === "running" ? "●" : st === "paused" ? "⏸" : "■";
+        const label = job.kind || "job";
+        const pctTxt = job.chunks_total > 0 ? ` ${pct.toFixed(0)}%` : "";
+        const etaTxt = st === "running" && etaStr ? ` · ${etaStr}` : "";
+        pill.textContent = `${icon} ${label}${pctTxt}${etaTxt}`;
+        pill.className = `job-pill admin-only${st !== "running" ? ` ${st}` : ""}`;
+      } else {
+        pill.className = "job-pill admin-only hidden";
+      }
+    }
+
     const badge = $("job-state-badge");
     badge.textContent = st;
     badge.className = "badge " + (st === "running" ? "badge-teal" : st === "paused" ? "badge-accent" : st === "abandoning" ? "badge-danger" : "");
@@ -809,7 +925,6 @@
       modeSel.disabled = false;
     }
 
-    const pct = Math.max(0, Math.min(100, Number(job.percent || 0)));
     const bar = $("job-progress-bar");
     const fill = $("job-progress-fill");
     bar.setAttribute("aria-valuenow", String(Math.round(pct)));
@@ -823,8 +938,17 @@
     } else if (job.chunks_done > 0) {
       parts.push(`${job.chunks_done} chunks`);
     }
+    if (job.chunks_per_min) {
+      parts.push(`${job.chunks_per_min}/min`);
+    }
+    if (etaStr) {
+      parts.push(etaStr);
+    }
     if (job.applied || job.pending) {
       parts.push(`${job.applied} applied / ${job.pending} pending`);
+    }
+    if (job.deferred_chunks) {
+      parts.push(`${job.deferred_chunks} deferred`);
     }
     if (job.remaining_unconsolidated != null) {
       parts.push(`${job.remaining_unconsolidated} left in queue`);
@@ -836,7 +960,7 @@
     } else {
       stopJobPolling();
       if (prevState && prevState !== "idle") {
-        loadFactory();
+        if (state.activeTab === "factory") loadFactory();
         loadInboxBadge();
         loadSubjects();
       }
@@ -849,14 +973,14 @@
   function startJobPolling() {
     if (state.jobPollTimer) return;
     state.jobPollTimer = setInterval(async () => {
-      if (!isAdmin() || state.activeTab !== "factory") return;
+      if (!isAdmin()) return;
       try {
         const job = await apiFetch("/api/jobs/current");
         renderJobControl(job);
       } catch {
         // ignore transient poll error
       }
-    }, 2000);
+    }, 3000);
   }
 
   function stopJobPolling() {
@@ -888,7 +1012,18 @@
       $("set-model-answer").value = s.llm.models.answer || "";
       $("set-llm-temp").value = s.llm.temperature ?? 0.1;
       $("set-llm-max-tokens").value = s.llm.max_tokens ?? 4096;
+      $("set-llm-timeout").value = s.llm.timeout_s ?? 180;
+      $("set-llm-read-timeout").value = s.llm.read_timeout_s ?? 60;
+      $("set-llm-stream").checked = s.llm.stream !== false;
       $("set-llm-thinking").checked = Boolean(s.llm.enable_thinking);
+
+      const rev = s.review || {};
+      const autoOps = new Set(rev.auto_apply_ops || ["ADD", "MERGE"]);
+      $("set-review-min-conf").value = rev.min_confidence ?? 0.75;
+      $("set-review-op-add").checked = autoOps.has("ADD");
+      $("set-review-op-merge").checked = autoOps.has("MERGE");
+      $("set-review-op-update").checked = autoOps.has("UPDATE");
+      $("set-review-traces").checked = rev.traces_need_review !== false;
 
       $("set-sleep-batch").value = s.sleep.batch_chunks ?? 4;
       $("set-sleep-concurrency").value = s.sleep.concurrency ?? 1;
@@ -1084,6 +1219,7 @@
   function wireEvents() {
     document.querySelectorAll(".nav-tab").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
     document.querySelectorAll(".subtab").forEach((b) => b.addEventListener("click", () => switchSubtab(b.dataset.subtab)));
+    $("topbar-job-pill")?.addEventListener("click", () => switchTab("factory"));
 
     $("login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1114,10 +1250,14 @@
       closeDrawer();
       $("drop-modal").classList.add("hidden");
       $("flag-modal").classList.add("hidden");
-      ["search-results", "inbox-changes", "inbox-signals", "inbox-audit", "inbox-lint", "doc-list", "ku-list", "factory-stats", "sleep-runs-table", "usage-table", "graph-canvas"].forEach((id) => {
+      ["search-results", "inbox-changes-list", "inbox-signals", "inbox-audit", "inbox-lint", "doc-list", "ku-list", "factory-stats", "sleep-runs-table", "usage-table", "graph-canvas"].forEach((id) => {
         const el = $(id);
         if (el) el.innerHTML = "";
       });
+      state.lintLoaded = false;
+      state.pendingItems = [];
+      state.pendingTotal = 0;
+      state.readyCount = 0;
       $("ask-card").classList.add("hidden");
       $("bisect-output").classList.add("hidden");
       $("bisect-output").textContent = "";
@@ -1137,7 +1277,33 @@
     $("ku-subject").addEventListener("change", loadKnowledge);
     $("ku-dirty-only").addEventListener("change", renderKnowledgeList);
     $("ku-filter").addEventListener("input", renderKnowledgeList);
-    $("refresh-inbox-btn").addEventListener("click", loadInbox);
+    $("refresh-inbox-btn").addEventListener("click", () => loadInbox());
+    $("inbox-ready-filter")?.addEventListener("change", renderPendingChanges);
+    $("inbox-op-filter")?.addEventListener("change", renderPendingChanges);
+    $("inbox-search-filter")?.addEventListener("input", renderPendingChanges);
+    $("bulk-approve-btn")?.addEventListener("click", async () => {
+      const btn = $("bulk-approve-btn");
+      if (!btn || btn.disabled) return;
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Approving…";
+      try {
+        const res = await apiFetch("/api/changes/bulk-approve", {
+          method: "POST",
+          body: JSON.stringify({ max_count: 100 }),
+        });
+        const staleMsg = res.stale && res.stale.length ? ` (${res.stale.length} marked stale)` : "";
+        showToast(`Approved ${res.approved_count} change(s)${staleMsg}`);
+        await loadInbox();
+        loadSubjects();
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+        updateInboxCounters();
+      }
+    });
     $("graph-subject").addEventListener("change", loadGraph);
     $("reload-graph-btn").addEventListener("click", loadGraph);
 
@@ -1319,6 +1485,11 @@
         sources.push(entry);
       });
 
+      const autoApplyOps = [];
+      if ($("set-review-op-add")?.checked) autoApplyOps.push("ADD");
+      if ($("set-review-op-merge")?.checked) autoApplyOps.push("MERGE");
+      if ($("set-review-op-update")?.checked) autoApplyOps.push("UPDATE");
+
       const payload = {
         llm: {
           fast: $("set-model-fast").value.trim(),
@@ -1326,6 +1497,9 @@
           answer: $("set-model-answer").value.trim(),
           temperature: Number($("set-llm-temp").value),
           max_tokens: Number($("set-llm-max-tokens").value),
+          timeout_s: Number($("set-llm-timeout").value),
+          read_timeout_s: Number($("set-llm-read-timeout").value),
+          stream: Boolean($("set-llm-stream").checked),
           enable_thinking: Boolean($("set-llm-thinking").checked),
         },
         sleep: {
@@ -1336,6 +1510,11 @@
           probe_sample: Number($("set-sleep-probes").value),
           catchup_briefs_at_end: Boolean($("set-catchup-briefs").checked),
           catchup_rehearsal_at_end: Boolean($("set-catchup-rehearsal").checked),
+        },
+        review: {
+          auto_apply_ops: autoApplyOps,
+          min_confidence: Number($("set-review-min-conf").value),
+          traces_need_review: Boolean($("set-review-traces").checked),
         },
         auto: {
           enabled: Boolean($("set-auto-enabled").checked),
@@ -1418,6 +1597,11 @@
         return;
       }
 
+      if (target.id === "inbox-load-more-btn") {
+        loadInbox({ limit: Math.min(500, (state.pendingLimit || 100) + 100) });
+        return;
+      }
+
       if (target.classList.contains("approve-chg-btn")) {
         if (target.disabled) return;
         const id = target.dataset.id;
@@ -1440,7 +1624,15 @@
             }),
           });
           showToast(`Approved ${id}`);
-          loadInbox();
+          const hadDependents = state.pendingItems.some((entry) => entry.change.depends_on === id);
+          state.pendingItems = state.pendingItems.filter((entry) => entry.change.id !== id);
+          state.pendingTotal = Math.max(0, state.pendingTotal - 1);
+          state.readyCount = Math.max(0, state.readyCount - 1);
+          if (card) card.remove();
+          updateInboxCounters();
+          if (hadDependents || state.pendingItems.length === 0) {
+            loadInbox();
+          }
           loadSubjects();
         } catch (err) {
           target.disabled = false;
@@ -1453,6 +1645,8 @@
       if (target.classList.contains("reject-chg-btn")) {
         if (target.disabled) return;
         const id = target.dataset.id;
+        const card = target.closest("[data-change-id]");
+        const wasReady = card?.dataset.ready !== "0";
         const origLabel = target.textContent;
         target.disabled = true;
         target.textContent = "Rejecting…";
@@ -1462,7 +1656,15 @@
             body: JSON.stringify({ note: "Rejected via Web UI" }),
           });
           showToast(`Rejected ${id}`);
-          loadInbox();
+          const hadDependents = state.pendingItems.some((entry) => entry.change.depends_on === id);
+          state.pendingItems = state.pendingItems.filter((entry) => entry.change.id !== id);
+          state.pendingTotal = Math.max(0, state.pendingTotal - 1);
+          if (wasReady) state.readyCount = Math.max(0, state.readyCount - 1);
+          if (card) card.remove();
+          updateInboxCounters();
+          if (hadDependents || state.pendingItems.length === 0) {
+            loadInbox();
+          }
         } catch (err) {
           target.disabled = false;
           target.textContent = origLabel;

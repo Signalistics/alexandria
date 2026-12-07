@@ -29,6 +29,7 @@ from ..model import (
     Caller,
     ChangeStatus,
     DistillMode,
+    Op,
     SignalStatus,
     UnitKind,
     UnitStatus,
@@ -39,8 +40,10 @@ from ..security.auth import SESSION_COOKIE
 from ..security.scrub import is_secret_file
 from ..sleep.cycle import run_sleep
 from ..sleep.review import (
+    ALWAYS_REVIEW,
     REGRESSION_KEY,
     approve,
+    approve_ready_changes,
     clear_regression,
     edit_unit,
     reject,
@@ -111,6 +114,12 @@ class ApproveBody(BaseModel):
     redact_trace_quotes: bool = False
 
 
+class BulkApproveBody(BaseModel):
+    change_ids: list[str] | None = None
+    max_count: int = Field(default=100, ge=1, le=500)
+    note: str | None = None
+
+
 class NoteBody(BaseModel):
     note: str | None = None
 
@@ -135,7 +144,16 @@ class SettingsLLMUpdate(BaseModel):
     answer: str | None = Field(default=None, min_length=1, max_length=200)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=256, le=32768)
+    stream: bool | None = None
+    timeout_s: float | None = Field(default=None, ge=10.0, le=3600.0)
+    read_timeout_s: float | None = Field(default=None, ge=5.0, le=600.0)
     enable_thinking: bool | None = None
+
+
+class SettingsReviewUpdate(BaseModel):
+    auto_apply_ops: list[Op] | None = None
+    min_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    traces_need_review: bool | None = None
 
 
 class SettingsSleepUpdate(BaseModel):
@@ -166,6 +184,7 @@ class SettingsSourceUpdate(BaseModel):
 class SettingsUpdateBody(BaseModel):
     llm: SettingsLLMUpdate | None = None
     sleep: SettingsSleepUpdate | None = None
+    review: SettingsReviewUpdate | None = None
     auto: SettingsAutoUpdate | None = None
     sources: list[SettingsSourceUpdate] | None = None
 
@@ -787,9 +806,38 @@ def create_app(app: App) -> FastAPI:
         return {**res.__dict__, "acl": requested_acl}
 
     @api.get("/api/inbox")
-    def inbox_endpoint(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
+    def inbox_endpoint(
+        include_lint: bool = True,
+        include_auto_applied: bool = True,
+        limit: int = Query(100, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:inbox")
-        return build_inbox_payload(app, caller, include_auto_applied=True)
+        return build_inbox_payload(
+            app,
+            caller,
+            include_auto_applied=include_auto_applied,
+            include_lint=include_lint,
+            pending_limit=limit,
+            pending_offset=offset,
+        )
+
+    @api.post("/api/changes/bulk-approve")
+    def bulk_approve_endpoint(
+        body: BulkApproveBody | None = None,
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:bulk_approve")
+        payload = body or BulkApproveBody()
+        return approve_ready_changes(
+            app,
+            by=caller.name,
+            caller_groups=caller.groups,
+            change_ids=payload.change_ids,
+            max_count=payload.max_count,
+            note=payload.note,
+        )
 
     @api.post("/api/changes/{change_id}/approve")
     def approve_endpoint(
@@ -1021,6 +1069,9 @@ def create_app(app: App) -> FastAPI:
                 },
                 "temperature": llm.temperature,
                 "max_tokens": llm.max_tokens,
+                "stream": llm.stream,
+                "timeout_s": llm.timeout_s,
+                "read_timeout_s": llm.read_timeout_s,
                 "enable_thinking": enable_thinking,
                 "available_models": list_available_models(llm) if discover_models else [],
             },
@@ -1033,6 +1084,11 @@ def create_app(app: App) -> FastAPI:
                 "catchup_rehearsal_at_end": app.cfg.sleep.catchup_rehearsal_at_end,
                 "probe_sample": app.cfg.sleep.probe_sample,
                 "retention_drop_threshold": app.cfg.sleep.retention_drop_threshold,
+            },
+            "review": {
+                "auto_apply_ops": [op.value for op in app.cfg.review.auto_apply_ops],
+                "min_confidence": app.cfg.review.min_confidence,
+                "traces_need_review": app.cfg.review.traces_need_review,
             },
             "auto": {
                 "enabled": app.cfg.auto.enabled,
@@ -1080,12 +1136,35 @@ def create_app(app: App) -> FastAPI:
             if body.llm.max_tokens is not None:
                 app.cfg.llm.max_tokens = body.llm.max_tokens
                 llm_changed = True
+            if body.llm.stream is not None:
+                app.cfg.llm.stream = body.llm.stream
+                llm_changed = True
+            if body.llm.timeout_s is not None:
+                app.cfg.llm.timeout_s = body.llm.timeout_s
+                llm_changed = True
+            if body.llm.read_timeout_s is not None:
+                app.cfg.llm.read_timeout_s = body.llm.read_timeout_s
+                llm_changed = True
             if body.llm.enable_thinking is not None:
                 app.cfg.llm.think = body.llm.enable_thinking
                 ctk = dict(app.cfg.llm.extra_body.get("chat_template_kwargs") or {})
                 ctk["enable_thinking"] = body.llm.enable_thinking
                 app.cfg.llm.extra_body["chat_template_kwargs"] = ctk
                 llm_changed = True
+
+        if body.review is not None:
+            if body.review.auto_apply_ops is not None:
+                forbidden_ops = [op.value for op in body.review.auto_apply_ops if op in ALWAYS_REVIEW]
+                if forbidden_ops:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"operations always require human review: {', '.join(forbidden_ops)}",
+                    )
+                app.cfg.review.auto_apply_ops = list(dict.fromkeys(body.review.auto_apply_ops))
+            if body.review.min_confidence is not None:
+                app.cfg.review.min_confidence = body.review.min_confidence
+            if body.review.traces_need_review is not None:
+                app.cfg.review.traces_need_review = body.review.traces_need_review
 
         if body.sleep is not None:
             for field_name in (
