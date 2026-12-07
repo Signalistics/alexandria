@@ -147,9 +147,9 @@ def test_acl_normalization_non_ascii_personal_group_and_key_namespace_isolation(
     # Non-ASCII username gets deterministic hashed personal group (never None / everyone).
     non_ascii_pg = personal_group("田中")
     assert non_ascii_pg is not None and non_ascii_pg.startswith("user:u-")
-    assert personal_group("tim") == "user:tim"
-    assert personal_group("tim!") != personal_group("tim")
-    assert personal_group("tim", prefix="key") == "key:tim"
+    assert personal_group("sam") == "user:sam"
+    assert personal_group("sam!") != personal_group("sam")
+    assert personal_group("sam", prefix="key") == "key:sam"
 
     # Proxy auth strips forged external `user:*` / `key:*` groups from Remote-Groups.
     resolver = AuthResolver(AuthConfig(mode="proxy"))

@@ -30,7 +30,7 @@ def hash_key(raw: str) -> str:
 def personal_group(name: str | None, *, prefix: str = "user") -> str | None:
     """Return a collision-safe per-caller private ACL group (`user:<id>` or `key:<id>`).
 
-    Clean ASCII usernames (`tim`, `alice.smith`) map deterministically to `user:tim` / `user:alice.smith`.
+    Clean ASCII usernames (`sam`, `alice.smith`) map deterministically to `user:sam` / `user:alice.smith`.
     Names with stripped punctuation or non-ASCII scripts append a stable hash suffix so distinct
     usernames never collide and non-ASCII users never fall back to `everyone`.
     """

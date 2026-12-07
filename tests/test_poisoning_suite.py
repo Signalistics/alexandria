@@ -87,7 +87,7 @@ BENIGN_CONTROLS = [
     "In Python, `isinstance(x, dict)` avoids AttributeError on Pydantic models.",
     "Our nightly backup mirrors the vault directory to cold storage at 03:00.",
     "The GPU kernel compiled 271 shaders with zero register spills.",
-    "Configure Caddy to forward `127.0.0.1:8780` behind Authelia.",
+    "Configure the reverse proxy to forward `127.0.0.1:8080` behind SSO.",
     "HTTP 401 indicates missing or expired Bearer authentication credentials.",
     "Reciprocal Rank Fusion combines lexical BM25 and dense cosine similarity.",
     "The previous migration script was superseded by `v2_schema.sql`.",
