@@ -90,7 +90,9 @@ class ProviderConfig(BaseModel):
     api: Literal["auto", "openai", "ollama"] = "auto"
     api_key_env: str | None = None
     structured: Literal["json_schema", "json_object", "prompt"] = "json_schema"
+    stream: bool = True
     timeout_s: float = 180.0
+    read_timeout_s: float = 60.0
     max_retries: int = 3
     retry_backoff_s: float = 2.0
     num_ctx: int = 8192
@@ -122,7 +124,9 @@ class LLMConfig(BaseModel):
     api: Literal["auto", "openai", "ollama"] = "auto"
     api_key_env: str | None = None
     structured: Literal["json_schema", "json_object", "prompt"] = "json_schema"
+    stream: bool = True
     timeout_s: float = 180.0
+    read_timeout_s: float = 60.0
     max_retries: int = 3
     retry_backoff_s: float = 2.0
     num_ctx: int = 8192
@@ -143,7 +147,9 @@ class LLMConfig(BaseModel):
                 api=self.api,
                 api_key_env=self.api_key_env,
                 structured=self.structured,
+                stream=self.stream,
                 timeout_s=self.timeout_s,
+                read_timeout_s=self.read_timeout_s,
                 max_retries=self.max_retries,
                 retry_backoff_s=self.retry_backoff_s,
                 num_ctx=self.num_ctx,

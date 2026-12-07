@@ -35,6 +35,10 @@ class LLMTimeout(LLMError):
     """Model server timed out before completing the request."""
 
 
+class LLMCancelled(AlexandriaError):
+    """In-flight LLM request was cancelled cooperatively by job control."""
+
+
 class ReviewError(AlexandriaError):
     """Review gate or change-application error."""
 

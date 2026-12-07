@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import threading
 from collections.abc import Callable
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING
@@ -131,17 +132,28 @@ def render_chunks(chunks: list[Chunk]) -> str:
     return "Material:\n\n" + "\n\n".join(parts)
 
 
-def extract_batch(app: App, chunks: list[Chunk]) -> tuple[list[Candidate], int]:
+def extract_batch(
+    app: App,
+    chunks: list[Chunk],
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[Candidate], int]:
     traces = [c for c in chunks if c.connector == "traces"]
     if traces and len(traces) < len(chunks):
         docs = [c for c in chunks if c.connector != "traces"]
-        a_cands, a_drop = _extract(app, docs, trace=False)
-        b_cands, b_drop = _extract(app, traces, trace=True)
+        a_cands, a_drop = _extract(app, docs, trace=False, cancel_event=cancel_event)
+        b_cands, b_drop = _extract(app, traces, trace=True, cancel_event=cancel_event)
         return a_cands + b_cands, a_drop + b_drop
-    return _extract(app, chunks, trace=bool(traces))
+    return _extract(app, chunks, trace=bool(traces), cancel_event=cancel_event)
 
 
-def _extract(app: App, chunks: list[Chunk], *, trace: bool) -> tuple[list[Candidate], int]:
+def _extract(
+    app: App,
+    chunks: list[Chunk],
+    *,
+    trace: bool,
+    cancel_event: threading.Event | None = None,
+) -> tuple[list[Candidate], int]:
     batch_acl = acl_mod.combine([c.acl for c in chunks])
     known_subjects = app.index.all_subjects(groups=batch_acl) or ["general"]
     topics_map = app.index.topics_by_subject(groups=batch_acl)
@@ -151,6 +163,13 @@ def _extract(app: App, chunks: list[Chunk], *, trace: bool) -> tuple[list[Candid
         subjects=", ".join(known_subjects[:40]),
         topics=", ".join(all_topics[:40]) or "(none yet)",
     )
+    extra_kw: dict[str, object] = {}
+    if len(chunks) > 1:
+        # Fail fast on ReadTimeout/504 so extract_adaptive halves heavy batches instead of retrying
+        # the same oversized prompt and piling zombie slots onto the GPU server.
+        extra_kw["retry_on_read_timeout"] = False
+    if cancel_event is not None:
+        extra_kw["cancel_event"] = cancel_event
     out = app.llm.json(
         "fast",
         system,
@@ -158,6 +177,7 @@ def _extract(app: App, chunks: list[Chunk], *, trace: bool) -> tuple[list[Candid
         ExtractionOut,
         purpose="extract",
         max_tokens=min(app.cfg.llm.max_tokens, 400 + 200 * MAX_CANDIDATES),
+        **extra_kw,  # type: ignore[arg-type]
     )
 
     by_label = {f"C{i}": c for i, c in enumerate(chunks, 1)}
@@ -268,10 +288,12 @@ def extract_adaptive(
     app: App,
     chunks: list[Chunk],
     say: Callable[[str], None] | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[Candidate], int]:
     """Extract, halving the batch automatically whenever a model truncates or times out on a heavy batch."""
     try:
-        return extract_batch(app, chunks)
+        return extract_batch(app, chunks, cancel_event=cancel_event)
     except (LLMTruncated, LLMTimeout) as exc:
         if len(chunks) == 1:
             raise
@@ -279,8 +301,8 @@ def extract_adaptive(
         if say:
             reason = "timed out" if isinstance(exc, LLMTimeout) else "truncated"
             say(f"extract: {reason}; splitting {len(chunks)} chunks into {mid} + {len(chunks) - mid}")
-        a_cands, a_drop = extract_adaptive(app, chunks[:mid], say)
-        b_cands, b_drop = extract_adaptive(app, chunks[mid:], say)
+        a_cands, a_drop = extract_adaptive(app, chunks[:mid], say, cancel_event=cancel_event)
+        b_cands, b_drop = extract_adaptive(app, chunks[mid:], say, cancel_event=cancel_event)
         return a_cands + b_cands, a_drop + b_drop
 
 

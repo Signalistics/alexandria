@@ -18,7 +18,12 @@ class TriagePlan:
     skipped: list[str] = field(default_factory=list)
 
 
-def plan_batches(app: App, max_chunks: int | None = None) -> TriagePlan:
+def plan_batches(
+    app: App,
+    max_chunks: int | None = None,
+    *,
+    exclude_chunk_ids: set[str] | None = None,
+) -> TriagePlan:
     """Batch unconsolidated chunks isolated by (trace, quarantine, trust, distill_mode, acl).
 
     Strict partitioning guarantees a quarantined/external/restricted chunk never shares an
@@ -26,7 +31,9 @@ def plan_batches(app: App, max_chunks: int | None = None) -> TriagePlan:
     """
     cfg = app.cfg.sleep
     limit = max_chunks if max_chunks is not None else cfg.max_chunks_per_run
-    raw = app.index.unconsolidated_chunks(limit=limit)
+    excluded = exclude_chunk_ids or set()
+    fetch_limit = limit + len(excluded)
+    raw = [ch for ch in app.index.unconsolidated_chunks(limit=fetch_limit) if ch.id not in excluded][:limit]
     plan = TriagePlan()
     groups: dict[tuple[bool, bool, str, str, tuple[str, ...]], list[Chunk]] = collections.defaultdict(list)
 

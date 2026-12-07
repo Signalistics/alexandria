@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from .errors import LLMError, LLMTimeout
+from .errors import LLMCancelled, LLMError, LLMTimeout
 from .llm.router import is_outage
 from .model import utcnow
 
@@ -41,6 +41,10 @@ class JobControl:
     @property
     def is_aborted(self) -> bool:
         return self._abort_event.is_set()
+
+    @property
+    def abort_event(self) -> threading.Event:
+        return self._abort_event
 
     def pause(self) -> None:
         self._resume_event.clear()
@@ -377,17 +381,19 @@ class JobManager:
                 total_applied = 0
                 total_pending = 0
                 total_errors: list[str] = []
+                deferred_chunks: set[str] = set()
 
                 while True:
                     ctrl.check_pause_or_abort()
                     remaining = self.app.index.count_unconsolidated_chunks()
-                    if remaining <= 0:
+                    eligible = remaining - len(deferred_chunks)
+                    if eligible <= 0:
                         break
                     wave += 1
                     ctrl.report(
                         wave=wave,
                         stage="extract",
-                        message=f"Wave {wave} · {remaining} chunks left in queue",
+                        message=f"Wave {wave} · {eligible} chunks left in queue",
                     )
                     try:
                         rep = run_sleep(
@@ -397,6 +403,7 @@ class JobManager:
                             rehearsal=False,
                             control=ctrl,
                             cumulative_progress=True,
+                            exclude_chunk_ids=deferred_chunks,
                             progress=lambda msg, w=wave: ctrl.report(message=f"Wave {w} · {msg}"),
                         )
                     except LLMError as exc:
@@ -427,7 +434,9 @@ class JobManager:
                     total_applied += rep.applied
                     total_pending += rep.pending
                     total_errors.extend(rep.errors)
-                    if rep.chunks_read == 0 and rep.chunks_skipped == 0:
+                    if rep.failed_chunks:
+                        deferred_chunks.update(rep.failed_chunks)
+                    if rep.chunks_read == 0 and rep.chunks_skipped == 0 and not rep.failed_chunks:
                         break
                     # Brief yield so HTTP readers/writers & lock waiters stay responsive between waves.
                     time.sleep(0.05)
@@ -446,6 +455,7 @@ class JobManager:
                                 rehearsal=do_rehearsal,
                                 control=ctrl,
                                 cumulative_progress=True,
+                                exclude_chunk_ids=deferred_chunks,
                                 progress=lambda msg: ctrl.report(message=f"Final pass · {msg}"),
                             )
                             break
@@ -482,6 +492,7 @@ class JobManager:
                     "chunks_processed": total_read,
                     "applied": total_applied,
                     "pending": total_pending,
+                    "deferred_chunks": len(deferred_chunks),
                     "errors": total_errors[:20],
                 }
 
@@ -496,7 +507,7 @@ class JobManager:
                 self._rec.last_error = None
                 self._rec.last_summary = summary
                 self._control = None
-        except JobAborted:
+        except (JobAborted, LLMCancelled):
             now = utcnow().isoformat()
             with self._lock:
                 self._rec.state = "idle"

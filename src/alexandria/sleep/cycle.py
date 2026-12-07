@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ..errors import LLMError, LLMTimeout, ReviewError
+from ..errors import LLMCancelled, LLMError, LLMTimeout, ReviewError
 from ..jobs import JobAborted, JobControl
 from ..llm.router import is_outage
 from ..model import Candidate, Change, ChangeStatus, Op, SignalStatus, UnitStatus, new_id
@@ -45,6 +45,7 @@ class SleepReport:
     rehearsal: RehearsalReport | None = None
     commit: str | None = None
     errors: list[str] = field(default_factory=list)
+    failed_chunks: list[str] = field(default_factory=list)
 
     def stats(self) -> dict[str, Any]:
         d = {k: v for k, v in self.__dict__.items() if k != "rehearsal"}
@@ -62,6 +63,7 @@ def run_sleep(
     progress: Progress | None = None,
     control: JobControl | None = None,
     cumulative_progress: bool = False,
+    exclude_chunk_ids: set[str] | None = None,
 ) -> SleepReport:
     """Run one complete sleep curation pass under the App OS file lock."""
     say = progress or (lambda _m: None)
@@ -113,7 +115,7 @@ def run_sleep(
             if control is not None:
                 control.check_pause_or_abort()
                 control.report(stage="triage", message="Triaging unconsolidated chunks…")
-            plan = plan_batches(app, max_chunks)
+            plan = plan_batches(app, max_chunks, exclude_chunk_ids=exclude_chunk_ids)
             app.index.mark_chunks_consolidated(plan.skipped)
             rep.chunks_skipped = len(plan.skipped)
             total_batch_chunks = sum(len(b) for b in plan.batches)
@@ -137,11 +139,12 @@ def run_sleep(
                     )
 
             workers = max(1, int(app.cfg.sleep.concurrency))
+            cancel_ev = control.abort_event if control is not None else None
 
             def _extract_one(idx: int, batch: list[Any]) -> tuple[list[Candidate], int, LLMError | None]:
                 say(f"extract: batch {idx}/{len(plan.batches)} ({len(batch)} chunks)")
                 try:
-                    cands, dropped = extract_adaptive(app, batch, say)
+                    cands, dropped = extract_adaptive(app, batch, say, cancel_event=cancel_ev)
                     return cands, dropped, None
                 except LLMError as e:
                     return [], 0, e
@@ -179,7 +182,7 @@ def run_sleep(
 
             consecutive_timeouts = 0
 
-            def _handle_batch_error(batch_idx: int, err: LLMError) -> None:
+            def _handle_batch_error(batch_idx: int, batch: list[Any], err: LLMError) -> None:
                 nonlocal consecutive_timeouts
                 if is_outage(err):
                     raise err
@@ -190,6 +193,7 @@ def run_sleep(
                 else:
                     consecutive_timeouts = 0
                 rep.errors.append(f"batch {batch_idx}: {err}")
+                rep.failed_chunks.extend(c.id for c in batch)
 
             if workers > 1 and len(plan.batches) > 1:
                 # Extract in parallel windows while consolidating strictly in deterministic batch order.
@@ -207,7 +211,7 @@ def run_sleep(
                         results = [f.result() for f in futures]
                     for offset, (batch, (cands, dropped, err)) in enumerate(zip(window, results, strict=True)):
                         if err is not None:
-                            _handle_batch_error(start + offset + 1, err)
+                            _handle_batch_error(start + offset + 1, batch, err)
                             continue
                         consecutive_timeouts = 0
                         _finish_batch(start + offset + 1, batch, cands, dropped)
@@ -217,7 +221,7 @@ def run_sleep(
                         control.check_pause_or_abort()
                     cands, dropped, err = _extract_one(i, batch)
                     if err is not None:
-                        _handle_batch_error(i, err)
+                        _handle_batch_error(i, batch, err)
                         continue
                     consecutive_timeouts = 0
                     _finish_batch(i, batch, cands, dropped)
@@ -272,11 +276,11 @@ def run_sleep(
                 new_units = [u for u in fetched_touched.values() if u.status == UnitStatus.ACTIVE]
                 rep.probes_created = ensure_probes(app, new_units)
                 rep.rehearsal = rehearse(app, run_id, touched_units)
-        except JobAborted:
+        except (JobAborted, LLMCancelled):
             rep.ops = dict(ops_counter)
             app.index.finish_sleep_run(run_id, "abandoned", rep.stats())
             app.git_store.commit(f"Sleep {run_id} (abandoned: {rep.applied} applied, {rep.pending} for review)")
-            raise
+            raise JobAborted("job abandoned by user") from None
         except Exception as e:
             rep.ops = dict(ops_counter)
             rep.errors.append(f"{type(e).__name__}: {e}")
