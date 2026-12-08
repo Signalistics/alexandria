@@ -41,6 +41,7 @@ class SourceConfig(BaseModel):
     trust: TrustLevel | None = None
     distill: bool = True
     distill_policy: dict[str, DistillMode] = Field(default_factory=dict)
+    bucket_overrides: dict[str, str] = Field(default_factory=dict)
     lint_profile: Literal["obsidian", "alexandria", "off"] = "obsidian"
     review_days: int = 90
     inbox_days: int = 7
@@ -185,6 +186,7 @@ class EmbeddingConfig(BaseModel):
     query_prefix: str = ""
     document_prefix: str = ""
     timeout_s: float = 60.0
+    threads: int | None = 4
 
     def api_key(self) -> str | None:
         return _env_secret(self.api_key_env)
@@ -198,6 +200,7 @@ class RerankerConfig(BaseModel):
     model: str = "BAAI/bge-reranker-base"
     top_n: int = 20
     timeout_s: float = 30.0
+    threads: int | None = 4
 
     def api_key(self) -> str | None:
         return _env_secret(self.api_key_env)
@@ -266,6 +269,7 @@ class SleepConfig(BaseModel):
 
 class ReviewConfig(BaseModel):
     auto_apply_ops: list[Op] = Field(default_factory=lambda: [Op.ADD, Op.MERGE])
+    auto_apply_same_doc_updates: bool = True
     min_confidence: float = 0.75
     review_kinds: list[UnitKind] = Field(default_factory=list)
     traces_need_review: bool = True

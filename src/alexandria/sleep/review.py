@@ -40,9 +40,12 @@ def needs_review(app: App, change: Change, regression_open: bool) -> bool:
     unit = change.unit
     has_trace = unit is not None and any(s.connector == "traces" or s.trust == TrustLevel.TRACE for s in unit.sources)
     has_external = unit is not None and any(s.trust == TrustLevel.EXTERNAL for s in unit.sources)
+    op_auto_allowed = change.op in cfg.auto_apply_ops or (
+        change.op == Op.UPDATE and cfg.auto_apply_same_doc_updates and change.same_doc_refinement
+    )
     return (
         change.op in ALWAYS_REVIEW
-        or change.op not in cfg.auto_apply_ops
+        or not op_auto_allowed
         or change.distill_mode != DistillMode.AUTO
         or change.signal_id is not None
         or change.quarantine
@@ -366,6 +369,9 @@ def approve_ready_changes(
     *,
     caller_groups: Sequence[str],
     change_ids: Sequence[str] | None = None,
+    subject: str | None = None,
+    op: Op | None = None,
+    min_confidence: float | None = None,
     max_count: int = 100,
     skip_quarantined: bool = True,
     skip_contradict: bool = True,
@@ -378,7 +384,10 @@ def approve_ready_changes(
             fetched = app.index.changes_by_id(requested)
             candidates = [fetched[cid] for cid in requested if cid in fetched]
         else:
-            candidates = app.index.list_changes(status=ChangeStatus.PENDING, limit=max(max_count * 4, 500), order="asc")
+            scan_limit = (
+                10_000 if (subject or op is not None or min_confidence is not None) else max(max_count * 10, 2000)
+            )
+            candidates = app.index.list_changes(status=ChangeStatus.PENDING, limit=scan_limit, order="asc")
 
         all_target_ids = {tid for c in candidates for tid in c.target_ids}
         units_cache = app.index.units_by_id(all_target_ids) if all_target_ids else {}
@@ -398,10 +407,16 @@ def approve_ready_changes(
             if not change_visible_to(app, change, caller_groups, units_cache=units_cache):
                 skipped_ids.append(change.id)
                 continue
+            if subject and (change.unit is None or change.unit.subject != subject):
+                continue
+            if op is not None and change.op != op:
+                continue
+            if min_confidence is not None and change.confidence < min_confidence:
+                continue
             if skip_quarantined and change.quarantine:
                 skipped_ids.append(change.id)
                 continue
-            if skip_contradict and change.op == Op.CONTRADICT and change_ids is None:
+            if skip_contradict and change.op == Op.CONTRADICT and change_ids is None and op != Op.CONTRADICT:
                 skipped_ids.append(change.id)
                 continue
             if change.depends_on and change.depends_on not in applied_this_pass:
@@ -441,6 +456,107 @@ def approve_ready_changes(
             "skipped": skipped_ids,
             "commit": commit_sha,
         }
+
+
+def reject_pending_changes(
+    app: App,
+    by: str,
+    *,
+    caller_groups: Sequence[str],
+    change_ids: Sequence[str] | None = None,
+    subject: str | None = None,
+    op: Op | None = None,
+    max_confidence: float | None = None,
+    max_count: int = 100,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Bulk-reject matching pending changes visible to the reviewer, cascading STALE to dependents."""
+    with app.lock():
+        if change_ids is not None:
+            requested = [cid for cid in dict.fromkeys(change_ids) if cid]
+            fetched = app.index.changes_by_id(requested)
+            candidates = [fetched[cid] for cid in requested if cid in fetched]
+        else:
+            scan_limit = (
+                10_000 if (subject or op is not None or max_confidence is not None) else max(max_count * 10, 2000)
+            )
+            candidates = app.index.list_changes(status=ChangeStatus.PENDING, limit=scan_limit, order="asc")
+
+        all_target_ids = {tid for c in candidates for tid in c.target_ids}
+        units_cache = app.index.units_by_id(all_target_ids) if all_target_ids else {}
+
+        rejected_ids: list[str] = []
+        skipped_ids: list[str] = []
+        now = utcnow()
+
+        for change in candidates:
+            if len(rejected_ids) >= max_count:
+                break
+            # Re-fetch status in case a prior rejection in this pass marked this descendant STALE.
+            live = app.index.get_change(change.id)
+            if live is None or live.status != ChangeStatus.PENDING:
+                skipped_ids.append(change.id)
+                continue
+            if not change_visible_to(app, live, caller_groups, units_cache=units_cache):
+                skipped_ids.append(live.id)
+                continue
+            if subject and (live.unit is None or live.unit.subject != subject):
+                continue
+            if op is not None and live.op != op:
+                continue
+            if max_confidence is not None and live.confidence > max_confidence:
+                continue
+
+            live.status = ChangeStatus.REJECTED
+            live.decided_by = by
+            live.decided_at = now
+            live.note = note or "Bulk-rejected"
+            app.index.save_change(live)
+            if live.signal_id:
+                app.index.set_signal_status(live.signal_id, SignalStatus.DISMISSED)
+            _mark_descendants_stale(app, live.id, f"depends on rejected change {live.id}")
+            rejected_ids.append(live.id)
+
+        return {
+            "rejected": rejected_ids,
+            "rejected_count": len(rejected_ids),
+            "skipped": skipped_ids,
+        }
+
+
+def sweep_stale_changes(app: App, *, caller_groups: Sequence[str]) -> dict[str, Any]:
+    """Mark pending changes whose pinned target moved on or whose parent was rejected/stale as STALE."""
+    with app.lock():
+        pending = app.index.list_changes(status=ChangeStatus.PENDING, limit=10_000, order="asc")
+        all_target_ids = {tid for c in pending for tid in c.target_ids}
+        units_cache = app.index.units_by_id(all_target_ids) if all_target_ids else {}
+        stale_ids: list[str] = []
+        now = utcnow()
+        for chg in pending:
+            live = app.index.get_change(chg.id)
+            if live is None or live.status != ChangeStatus.PENDING:
+                continue
+            if not change_visible_to(app, live, caller_groups, units_cache=units_cache):
+                continue
+            reason: str | None = None
+            if live.depends_on:
+                parent = app.index.get_change(live.depends_on)
+                if parent is None or parent.status in (ChangeStatus.REJECTED, ChangeStatus.STALE):
+                    st_lbl = "missing" if parent is None else parent.status.value
+                    reason = f"depends on {st_lbl} change {live.depends_on}"
+            if reason is None and live.op != Op.NOOP:
+                try:
+                    _check_versions(app, live)
+                except StaleChange as exc:
+                    reason = str(exc)
+            if reason is not None:
+                live.status = ChangeStatus.STALE
+                live.note = reason
+                live.decided_at = now
+                app.index.save_change(live)
+                _mark_descendants_stale(app, live.id, f"depends on stale change {live.id}")
+                stale_ids.append(live.id)
+        return {"stale": stale_ids, "stale_count": len(stale_ids)}
 
 
 def describe_change(

@@ -43,27 +43,6 @@ _H1 = re.compile(r"^#\s+(.+)$", re.M)
 _MD_LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)#\s]+)")
 
 
-def _as_datetime(val: Any) -> datetime.datetime | None:
-    if isinstance(val, datetime.datetime):
-        return val.astimezone(datetime.UTC) if val.tzinfo else val.replace(tzinfo=datetime.UTC)
-    if isinstance(val, datetime.date):
-        return datetime.datetime(val.year, val.month, val.day, tzinfo=datetime.UTC)
-    if isinstance(val, str):
-        s = val.strip()
-        if not s:
-            return None
-        try:
-            d = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
-        except ValueError:
-            try:
-                d0 = datetime.date.fromisoformat(s[:10])
-                return datetime.datetime(d0.year, d0.month, d0.day, tzinfo=datetime.UTC)
-            except ValueError:
-                return None
-        return d.astimezone(datetime.UTC) if d.tzinfo else d.replace(tzinfo=datetime.UTC)
-    return None
-
-
 def _git_last_commit_map(root: Path) -> dict[str, datetime.datetime]:
     """Single git log call mapping vault-relative path -> latest commit timestamp (supports subdirs & non-ASCII)."""
     git = shutil.which("git")
@@ -196,6 +175,10 @@ def scan_vault(
 
         bucket_opt, _ = place_in_vault(rel, src.nested_projects)
         bucket = bucket_opt or "other"
+        for pattern, override_bucket in src.bucket_overrides.items():
+            if fnmatch.fnmatch(rel, pattern):
+                bucket = override_bucket
+                break
         subj = src.subject if src.subject_mode == "fixed" else subject_of(rel, src.subject)
 
         mtime = datetime.datetime.fromtimestamp(mtimes[rel], tz=datetime.UTC)

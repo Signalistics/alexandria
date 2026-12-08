@@ -47,7 +47,9 @@ from ..sleep.review import (
     clear_regression,
     edit_unit,
     reject,
+    reject_pending_changes,
     retire_unit,
+    sweep_stale_changes,
     verify_unit,
 )
 from ..store.bisect import bisect_retrieval
@@ -116,6 +118,18 @@ class ApproveBody(BaseModel):
 
 class BulkApproveBody(BaseModel):
     change_ids: list[str] | None = None
+    subject: str | None = None
+    op: Op | None = None
+    min_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_count: int = Field(default=100, ge=1, le=500)
+    note: str | None = None
+
+
+class BulkRejectBody(BaseModel):
+    change_ids: list[str] | None = None
+    subject: str | None = None
+    op: Op | None = None
+    max_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     max_count: int = Field(default=100, ge=1, le=500)
     note: str | None = None
 
@@ -152,6 +166,7 @@ class SettingsLLMUpdate(BaseModel):
 
 class SettingsReviewUpdate(BaseModel):
     auto_apply_ops: list[Op] | None = None
+    auto_apply_same_doc_updates: bool | None = None
     min_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     traces_need_review: bool | None = None
 
@@ -624,8 +639,13 @@ def create_app(app: App) -> FastAPI:
 
     @api.get("/api/units")
     def list_units_endpoint(
+        response: Response,
         subject: str | None = None,
         kind: str | None = None,
+        dirty_only: bool = False,
+        q: str | None = None,
+        limit: int | None = Query(None, ge=1, le=500),
+        offset: int = Query(0, ge=0),
         caller: Caller = Depends(resolve_request_caller),
     ) -> list[dict[str, Any]]:
         app.index.log_call(caller.name, "api:units")
@@ -633,8 +653,13 @@ def create_app(app: App) -> FastAPI:
             subject=subject,
             kinds=[kind] if kind else None,
             statuses=[UnitStatus.ACTIVE.value],
+            dirty_only=dirty_only,
+            query=q,
         )
-        return [u.model_dump(mode="json") for u in units if visible(u.acl, caller.groups)]
+        vis = [u for u in units if visible(u.acl, caller.groups)]
+        response.headers["X-Total-Count"] = str(len(vis))
+        page = vis[offset : offset + limit] if limit is not None else vis[offset:]
+        return [u.model_dump(mode="json") for u in page]
 
     @api.get("/api/units/{unit_id}")
     def get_unit_endpoint(
@@ -835,9 +860,36 @@ def create_app(app: App) -> FastAPI:
             by=caller.name,
             caller_groups=caller.groups,
             change_ids=payload.change_ids,
+            subject=payload.subject,
+            op=payload.op,
+            min_confidence=payload.min_confidence,
             max_count=payload.max_count,
             note=payload.note,
         )
+
+    @api.post("/api/changes/bulk-reject")
+    def bulk_reject_endpoint(
+        body: BulkRejectBody | None = None,
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:bulk_reject")
+        payload = body or BulkRejectBody()
+        return reject_pending_changes(
+            app,
+            by=caller.name,
+            caller_groups=caller.groups,
+            change_ids=payload.change_ids,
+            subject=payload.subject,
+            op=payload.op,
+            max_confidence=payload.max_confidence,
+            max_count=payload.max_count,
+            note=payload.note,
+        )
+
+    @api.post("/api/changes/sweep-stale")
+    def sweep_stale_endpoint(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:sweep_stale")
+        return sweep_stale_changes(app, caller_groups=caller.groups)
 
     @api.post("/api/changes/{change_id}/approve")
     def approve_endpoint(
@@ -1087,6 +1139,7 @@ def create_app(app: App) -> FastAPI:
             },
             "review": {
                 "auto_apply_ops": [op.value for op in app.cfg.review.auto_apply_ops],
+                "auto_apply_same_doc_updates": app.cfg.review.auto_apply_same_doc_updates,
                 "min_confidence": app.cfg.review.min_confidence,
                 "traces_need_review": app.cfg.review.traces_need_review,
             },
@@ -1161,6 +1214,8 @@ def create_app(app: App) -> FastAPI:
                         detail=f"operations always require human review: {', '.join(forbidden_ops)}",
                     )
                 app.cfg.review.auto_apply_ops = list(dict.fromkeys(body.review.auto_apply_ops))
+            if body.review.auto_apply_same_doc_updates is not None:
+                app.cfg.review.auto_apply_same_doc_updates = body.review.auto_apply_same_doc_updates
             if body.review.min_confidence is not None:
                 app.cfg.review.min_confidence = body.review.min_confidence
             if body.review.traces_need_review is not None:

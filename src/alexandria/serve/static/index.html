@@ -113,6 +113,9 @@
             <option value="ready">Ready only</option>
             <option value="blocked">Blocked by dependency</option>
           </select>
+          <select id="inbox-subject-filter" aria-label="Filter by subject">
+            <option value="">All subjects</option>
+          </select>
           <select id="inbox-op-filter" aria-label="Filter by operation">
             <option value="">All ops</option>
             <option value="ADD">ADD</option>
@@ -125,6 +128,8 @@
           <input id="inbox-search-filter" type="search" placeholder="Filter pending changes…" />
           <div class="spacer"></div>
           <span id="inbox-changes-summary" class="muted small mono"></span>
+          <button id="sweep-stale-btn" type="button" class="btn btn-subtle btn-sm hidden" title="Mark pending items whose target version moved on as stale">Sweep Stale</button>
+          <button id="bulk-reject-btn" type="button" class="btn btn-danger btn-sm hidden">Reject Filtered</button>
           <button id="bulk-approve-btn" type="button" class="btn btn-primary btn-sm hidden">Approve Ready</button>
         </div>
         <div id="inbox-changes-list"></div>
@@ -383,6 +388,9 @@
             <label class="facet checkbox-facet"><input id="set-review-op-merge" type="checkbox" /> Auto-apply MERGE</label>
             <label class="facet checkbox-facet"><input id="set-review-op-update" type="checkbox" /> Auto-apply UPDATE</label>
           </div>
+          <label class="facet checkbox-facet" style="margin-top:6px;">
+            <input id="set-review-same-doc-update" type="checkbox" /> Auto-apply same-doc internal UPDATE refinements
+          </label>
           <label class="facet checkbox-facet" style="margin-top:6px;">
             <input id="set-review-traces" type="checkbox" /> Require human review for session traces
           </label>

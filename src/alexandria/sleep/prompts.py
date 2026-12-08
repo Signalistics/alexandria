@@ -36,6 +36,7 @@ class ExtractionOut(BaseModel):
 class ConsolidationOutBase(BaseModel):
     op: Literal["ADD", "MERGE", "UPDATE", "SUPERSEDE", "CONTRADICT", "NOOP"]
     target_ids: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
     title: str | None = None
     body: str | None = None
     rationale: str = ""
@@ -43,7 +44,7 @@ class ConsolidationOutBase(BaseModel):
 
 
 def consolidation_schema(valid_ids: list[str]) -> type[ConsolidationOutBase]:
-    """Build a schema whose `target_ids` enum is strictly limited to retrieved unit IDs."""
+    """Build a schema whose `target_ids` and `depends_on` enums are strictly limited to retrieved unit IDs."""
     if not valid_ids:
         return ConsolidationOutBase
     id_lit = Literal[tuple(valid_ids)]  # type: ignore[valid-type]
@@ -51,6 +52,7 @@ def consolidation_schema(valid_ids: list[str]) -> type[ConsolidationOutBase]:
         "ConsolidationOut",
         __base__=ConsolidationOutBase,
         target_ids=(list[id_lit], Field(default_factory=list)),  # type: ignore[valid-type]
+        depends_on=(list[id_lit], Field(default_factory=list)),  # type: ignore[valid-type]
     )
 
 
@@ -101,6 +103,8 @@ CONSOLIDATE_SYSTEM = (
     "- SUPERSEDE: newer evidence replaces an older unit whose truth changed.\n"
     "- CONTRADICT: irreconcilable disagreement that a human must resolve.\n"
     "- NOOP: already fully captured with no new value.\n"
+    "If the candidate builds directly on an existing unit as a prerequisite premise/rule/policy, "
+    "list that unit's ID in `depends_on` (never list the unit being merged/updated itself; leave empty if none).\n"
     "Never drop concrete numbers or dates when merging or updating."
 )
 

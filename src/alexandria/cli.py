@@ -23,7 +23,17 @@ from .serve.answer import ask as run_ask
 from .serve.api import create_app
 from .serve.mcp_server import build_mcp_server
 from .sleep.cycle import run_sleep
-from .sleep.review import approve, clear_regression, describe_change, reject, retire_unit, verify_unit
+from .sleep.review import (
+    approve,
+    approve_ready_changes,
+    clear_regression,
+    describe_change,
+    reject,
+    reject_pending_changes,
+    retire_unit,
+    sweep_stale_changes,
+    verify_unit,
+)
 from .store.bisect import bisect_retrieval
 from .store.search import SearchFilters, hybrid_search
 
@@ -207,6 +217,31 @@ def cmd_reindex(config: Path | None = typer.Option(None, "--config", "-c")) -> N
     try:
         counts = app.reindex()
         console.print(f"Reindexed {counts['chunks']} chunks and {counts['units']} units.")
+    finally:
+        app.close()
+
+
+@cli.command("prune")
+def cmd_prune(
+    cache_days: int = typer.Option(30, "--cache-days", help="Delete LLM cache entries older than N days"),
+    cache_max_rows: int = typer.Option(5000, "--cache-max-rows", help="Keep at most N newest LLM cache entries"),
+    keep_sleep_runs: int = typer.Option(50, "--keep-sleep-runs", help="Keep the N most recent sleep run rows"),
+    log_days: int = typer.Option(30, "--log-days", help="Delete call_log and unit_usage rows older than N days"),
+    vacuum: bool = typer.Option(False, "--vacuum", help="Run SQLite VACUUM to reclaim freed pages on disk"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Prune old LLM cache entries, sleep_runs history, and logs; checkpoint WAL (and optionally VACUUM)."""
+    app = open_app(config)
+    try:
+        with app.lock():
+            removed = app.index.prune_maintenance(
+                llm_cache_days=cache_days,
+                llm_cache_max_rows=cache_max_rows,
+                keep_sleep_runs=keep_sleep_runs,
+                log_days=log_days,
+                vacuum=vacuum,
+            )
+        console.print_json(json.dumps({"pruned": removed, "vacuum": vacuum}, indent=2))
     finally:
         app.close()
 
@@ -417,6 +452,81 @@ def cmd_review_clear_regression(config: Path | None = typer.Option(None, "--conf
     try:
         clear_regression(app)
         console.print("[green]Cleared retention regression lock.[/green]")
+    finally:
+        app.close()
+
+
+@review_cli.command("bulk-approve")
+def cmd_review_bulk_approve(
+    subject: str | None = typer.Option(None, "--subject"),
+    op: str | None = typer.Option(None, "--op", help="ADD | MERGE | UPDATE | SUPERSEDE | CONTRADICT | ARCHIVE"),
+    min_confidence: float | None = typer.Option(None, "--min-confidence"),
+    max_count: int = typer.Option(100, "--max-count"),
+    by: str = typer.Option("cli-reviewer", "--by"),
+    note: str | None = typer.Option(None, "--note"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Bulk-approve ready pending changes in oldest-first dependency order."""
+    from .model import ADMIN, Op
+
+    op_enum = Op(op.upper()) if op else None
+    app = open_app(config)
+    try:
+        res = approve_ready_changes(
+            app,
+            by=by,
+            caller_groups=[ADMIN],
+            subject=subject,
+            op=op_enum,
+            min_confidence=min_confidence,
+            max_count=max_count,
+            note=note,
+        )
+        console.print_json(json.dumps(res, indent=2))
+    finally:
+        app.close()
+
+
+@review_cli.command("bulk-reject")
+def cmd_review_bulk_reject(
+    subject: str | None = typer.Option(None, "--subject"),
+    op: str | None = typer.Option(None, "--op"),
+    max_confidence: float | None = typer.Option(None, "--max-confidence"),
+    max_count: int = typer.Option(100, "--max-count"),
+    by: str = typer.Option("cli-reviewer", "--by"),
+    note: str | None = typer.Option(None, "--note"),
+    config: Path | None = typer.Option(None, "--config", "-c"),
+) -> None:
+    """Bulk-reject matching pending changes."""
+    from .model import ADMIN, Op
+
+    op_enum = Op(op.upper()) if op else None
+    app = open_app(config)
+    try:
+        res = reject_pending_changes(
+            app,
+            by=by,
+            caller_groups=[ADMIN],
+            subject=subject,
+            op=op_enum,
+            max_confidence=max_confidence,
+            max_count=max_count,
+            note=note,
+        )
+        console.print_json(json.dumps(res, indent=2))
+    finally:
+        app.close()
+
+
+@review_cli.command("sweep-stale")
+def cmd_review_sweep_stale(config: Path | None = typer.Option(None, "--config", "-c")) -> None:
+    """Mark pending changes whose pinned target moved on or parent failed as STALE."""
+    from .model import ADMIN
+
+    app = open_app(config)
+    try:
+        res = sweep_stale_changes(app, caller_groups=[ADMIN])
+        console.print_json(json.dumps(res, indent=2))
     finally:
         app.close()
 

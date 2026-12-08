@@ -361,6 +361,7 @@ class Change(BaseModel):
     signal_id: str | None = None
     quarantine: bool = False
     shared_ancestry: bool = False
+    same_doc_refinement: bool = False
     distill_mode: DistillMode = DistillMode.AUTO
     created_at: datetime = Field(default_factory=utcnow)
     decided_at: datetime | None = None

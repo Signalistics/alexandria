@@ -381,6 +381,8 @@ class JobManager:
                 total_pending = 0
                 total_errors: list[str] = []
                 deferred_chunks: set[str] = set()
+                accum_subjects: set[str] = set()
+                accum_units: set[str] = set()
 
                 while True:
                     ctrl.check_pause_or_abort()
@@ -433,6 +435,8 @@ class JobManager:
                     total_applied += rep.applied
                     total_pending += rep.pending
                     total_errors.extend(rep.errors)
+                    accum_subjects.update(rep.touched_subjects)
+                    accum_units.update(rep.touched_units)
                     if rep.failed_chunks:
                         deferred_chunks.update(rep.failed_chunks)
                         ctrl.report(deferred_chunks=len(deferred_chunks))
@@ -443,19 +447,41 @@ class JobManager:
 
                 ctrl.check_pause_or_abort()
                 if do_briefs or do_rehearsal:
+                    # Include subjects missing clean briefs and a bounded batch of units missing probes
+                    # so resumed catch-ups after a restart still build all briefs and probes.
+                    final_subjects = set(accum_subjects)
+                    if do_briefs:
+                        final_subjects.update(
+                            self.app.index.subjects_needing_briefs(self.app.cfg.sleep.brief_min_units)
+                        )
+                    final_units = set(accum_units)
+                    if do_rehearsal:
+                        # Cap probe creation on large backlogs so finalize doesn't stall for hours.
+                        if len(final_units) > 100:
+                            final_units = set(sorted(final_units)[:100])
+                        if len(final_units) < 100:
+                            missing = self.app.index.units_missing_probes(limit=100 - len(final_units))
+                            final_units.update(missing)
+                    final_max_briefs = max(self.app.cfg.sleep.max_briefs_per_run, len(final_subjects) * 4)
                     final_streak = 0
                     while True:
                         ctrl.check_pause_or_abort()
-                        ctrl.report(stage="briefs", message="Final pass: refreshing topic briefs & rehearsal probes…")
+                        ctrl.report(
+                            stage="briefs",
+                            message=f"Final pass: refreshing briefs ({len(final_subjects)} subjects) & probes…",
+                        )
                         try:
                             final_rep = run_sleep(
                                 self.app,
-                                max_chunks=1,
+                                max_chunks=0,
                                 briefs=do_briefs,
                                 rehearsal=do_rehearsal,
                                 control=ctrl,
                                 cumulative_progress=True,
                                 exclude_chunk_ids=deferred_chunks,
+                                extra_touched_subjects=final_subjects,
+                                extra_touched_units=final_units,
+                                max_briefs=final_max_briefs,
                                 progress=lambda msg: ctrl.report(message=f"Final pass · {msg}"),
                             )
                             break

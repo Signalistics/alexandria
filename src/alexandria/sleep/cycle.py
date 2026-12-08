@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -17,7 +18,7 @@ from .consolidate import Consolidator
 from .extract import candidates_from_signals, extract_adaptive
 from .rehearse import RehearsalReport, ensure_probes, reconcile_dirty_and_prune, rehearse
 from .review import REGRESSION_KEY, apply_change, needs_review
-from .triage import plan_batches
+from .triage import TriagePlan, plan_batches
 
 if TYPE_CHECKING:
     from ..app import App
@@ -46,9 +47,11 @@ class SleepReport:
     commit: str | None = None
     errors: list[str] = field(default_factory=list)
     failed_chunks: list[str] = field(default_factory=list)
+    touched_subjects: set[str] = field(default_factory=set)
+    touched_units: set[str] = field(default_factory=set)
 
     def stats(self) -> dict[str, Any]:
-        d = {k: v for k, v in self.__dict__.items() if k != "rehearsal"}
+        d = {k: v for k, v in self.__dict__.items() if k not in ("rehearsal", "touched_subjects", "touched_units")}
         if self.rehearsal is not None:
             d["rehearsal"] = {**self.rehearsal.__dict__, "pass_rate": self.rehearsal.pass_rate}
         return d
@@ -64,6 +67,9 @@ def run_sleep(
     control: JobControl | None = None,
     cumulative_progress: bool = False,
     exclude_chunk_ids: set[str] | None = None,
+    extra_touched_subjects: set[str] | None = None,
+    extra_touched_units: set[str] | None = None,
+    max_briefs: int | None = None,
 ) -> SleepReport:
     """Run one complete sleep curation pass under the App OS file lock."""
     say = progress or (lambda _m: None)
@@ -76,16 +82,17 @@ def run_sleep(
             app.index.start_sleep_run(run_id)
             regression_open = app.index.get_meta(REGRESSION_KEY) is not None
         cons = Consolidator(app, run_id)
-        touched_subjects: set[str] = set()
-        touched_units: set[str] = set()
+        touched_subjects: set[str] = set(extra_touched_subjects or ())
+        touched_units: set[str] = set(extra_touched_units or ())
 
         cancel_ev = control.abort_event if control is not None else None
+        handle_lock = threading.Lock()
 
         def handle(cand: Candidate) -> tuple[int, int]:
             if control is not None:
                 control.check_pause_or_abort()
             change: Change = cons.decide(cand, cancel_event=cancel_ev)
-            with app.lock():
+            with handle_lock, app.lock():
                 reg_open = regression_open or (app.index.get_meta(REGRESSION_KEY) is not None)
                 change.needs_review = needs_review(app, change, reg_open)
                 ops_counter[change.op.value] += 1
@@ -119,8 +126,11 @@ def run_sleep(
         try:
             if control is not None:
                 control.check_pause_or_abort()
-                control.report(stage="triage", message="Triaging unconsolidated chunks…")
-            plan = plan_batches(app, max_chunks, exclude_chunk_ids=exclude_chunk_ids)
+                if max_chunks != 0:
+                    control.report(stage="triage", message="Triaging unconsolidated chunks…")
+            plan = (
+                TriagePlan() if max_chunks == 0 else plan_batches(app, max_chunks, exclude_chunk_ids=exclude_chunk_ids)
+            )
             if plan.skipped:
                 with app.lock():
                     app.index.mark_chunks_consolidated(plan.skipped)
@@ -159,6 +169,22 @@ def run_sleep(
                 except LLMError as e:
                     return [], 0, e
 
+            def _handle_subject_group(subj_cands: list[Candidate]) -> tuple[int, int, list[str]]:
+                g_applied = 0
+                g_pending = 0
+                g_errors: list[str] = []
+                for cand in subj_cands:
+                    try:
+                        a_d, p_d = handle(cand)
+                    except LLMError as e:
+                        if is_outage(e):
+                            raise
+                        g_errors.append(f"consolidate {cand.title[:40]}: {e}")
+                        continue
+                    g_applied += a_d
+                    g_pending += p_d
+                return g_applied, g_pending, g_errors
+
             def _finish_batch(batch_idx: int, batch: list[Any], cands: list[Candidate], dropped: int) -> None:
                 rep.ungrounded_dropped += dropped
                 rep.candidates += len(cands)
@@ -169,16 +195,23 @@ def run_sleep(
                         stage="consolidate",
                         message=f"Consolidating {len(cands)} candidates from batch {batch_idx}/{len(plan.batches)}",
                     )
+                by_subject: dict[str, list[Candidate]] = collections.defaultdict(list)
                 for cand in cands:
-                    try:
-                        a_d, p_d = handle(cand)
-                    except LLMError as e:
-                        if is_outage(e):
-                            raise
-                        rep.errors.append(f"consolidate {cand.title[:40]}: {e}")
-                        continue
-                    batch_applied += a_d
-                    batch_pending += p_d
+                    by_subject[cand.subject].append(cand)
+                if workers > 1 and len(by_subject) > 1:
+                    # Run disjoint-subject consolidation groups concurrently while keeping each subject deterministic.
+                    with ThreadPoolExecutor(max_workers=min(workers, len(by_subject))) as cpool:
+                        futs = [cpool.submit(_handle_subject_group, grp) for grp in by_subject.values()]
+                        for fut in futs:
+                            g_a, g_p, g_errs = fut.result()
+                            batch_applied += g_a
+                            batch_pending += g_p
+                            rep.errors.extend(g_errs)
+                else:
+                    g_a, g_p, g_errs = _handle_subject_group(cands)
+                    batch_applied += g_a
+                    batch_pending += g_p
+                    rep.errors.extend(g_errs)
                 with app.lock():
                     app.index.mark_chunks_consolidated([c.id for c in batch])
                 rep.batches += 1
@@ -281,6 +314,8 @@ def run_sleep(
                 rep.pending += rep.archive_proposals
                 touched_subjects |= dirty_subjects
 
+                rep.touched_subjects = set(touched_subjects)
+                rep.touched_units = set(touched_units)
                 rep.ops = dict(ops_counter)
                 rep.commit = app.git_store.commit(
                     f"Sleep {run_id}: {rep.applied} applied, {rep.pending} for review\n\n"
@@ -294,7 +329,9 @@ def run_sleep(
                         stage="briefs", message=f"Refreshing topic briefs ({len(touched_subjects)} subjects)…"
                     )
                 say(f"anticipate: refreshing briefs for {len(touched_subjects)} subject(s)")
-                written_briefs, archived_briefs = refresh_briefs(app, touched_subjects, control=control)
+                written_briefs, archived_briefs = refresh_briefs(
+                    app, touched_subjects, max_briefs=max_briefs, control=control
+                )
                 rep.briefs = len(written_briefs)
                 if written_briefs or archived_briefs:
                     with app.lock():

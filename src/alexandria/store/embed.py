@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections.abc import Sequence
 from typing import Any, Protocol
@@ -128,6 +129,9 @@ class FastEmbedder:
     is_semantic: bool = True
 
     def __init__(self, cfg: EmbeddingConfig) -> None:
+        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+        os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+        os.environ.setdefault("DO_NOT_TRACK", "1")
         try:
             from fastembed import TextEmbedding  # type: ignore[import-not-found]
         except ImportError as e:
@@ -135,7 +139,13 @@ class FastEmbedder:
                 "fastembed is not installed; install with `pip install 'alexandria-engine[embed]'`"
             ) from e
         self.cfg = cfg
-        self._model = TextEmbedding(model_name=cfg.model)
+        kwargs: dict[str, Any] = {"model_name": cfg.model}
+        if cfg.threads and cfg.threads > 0:
+            kwargs["threads"] = int(cfg.threads)
+        try:
+            self._model = TextEmbedding(**kwargs)
+        except TypeError:
+            self._model = TextEmbedding(model_name=cfg.model)
         self.dimensions = cfg.dimensions
 
     def embed(self, texts: Sequence[str]) -> list[Vector]:

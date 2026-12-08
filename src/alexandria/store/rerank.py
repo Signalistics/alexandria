@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from typing import Any, Protocol
 
@@ -98,6 +99,9 @@ class FastEmbedReranker:
     enabled: bool = True
 
     def __init__(self, cfg: RerankerConfig) -> None:
+        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+        os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+        os.environ.setdefault("DO_NOT_TRACK", "1")
         try:
             from fastembed.rerank.cross_encoder import TextCrossEncoder  # type: ignore[import-not-found]
         except ImportError as e:
@@ -105,7 +109,13 @@ class FastEmbedReranker:
                 "fastembed is not installed; install with `pip install 'alexandria-engine[embed]'`"
             ) from e
         self.cfg = cfg
-        self._model = TextCrossEncoder(model_name=cfg.model)
+        kwargs: dict[str, Any] = {"model_name": cfg.model}
+        if cfg.threads and cfg.threads > 0:
+            kwargs["threads"] = int(cfg.threads)
+        try:
+            self._model = TextCrossEncoder(**kwargs)
+        except TypeError:
+            self._model = TextCrossEncoder(model_name=cfg.model)
 
     def rerank(self, query: str, documents: Sequence[str], *, top_n: int | None = None) -> list[tuple[int, float]]:
         if not documents:

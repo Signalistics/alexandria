@@ -21,6 +21,10 @@ if TYPE_CHECKING:
 
 PROMOTED_KEY = "context_promoted"
 _NON_BRIEF = [k.value for k in UnitKind if k != UnitKind.BRIEF]
+_BRIEF_MAX_CHARS = 18_000
+_BRIEF_MAX_UNIT_CHARS = 1_200
+_BRIEF_MAX_MAP_BATCHES = 6
+_BRIEF_MAX_SOURCES = 60
 
 
 def brief_id(subject: str, topic: str, acl: tuple[str, ...]) -> str:
@@ -53,24 +57,130 @@ def _archive_brief(app: App, brief: KnowledgeUnit) -> None:
     )
 
 
+def _prioritize_units(units: list[KnowledgeUnit]) -> list[KnowledgeUnit]:
+    """Deterministic priority ordering: verified first, higher confidence, newer updated_at."""
+    return sorted(
+        units,
+        key=lambda u: (
+            not bool(u.verified_by),
+            -float(u.confidence),
+            -u.updated_at.timestamp(),
+            u.id,
+        ),
+    )
+
+
+def _format_brief_entry(u: KnowledgeUnit) -> str:
+    body = u.body.strip()
+    if len(body) > _BRIEF_MAX_UNIT_CHARS:
+        body = body[: _BRIEF_MAX_UNIT_CHARS - 1].rstrip() + "…"
+    return f"[{u.id}] ({u.kind.value}) {u.title}\n{body}"
+
+
+def _pack_entries(entries: list[str], *, max_chars: int = _BRIEF_MAX_CHARS) -> list[list[str]]:
+    batches: list[list[str]] = []
+    cur: list[str] = []
+    cur_len = 0
+    for entry in entries:
+        elen = len(entry) + 2
+        if cur and cur_len + elen > max_chars:
+            batches.append(cur)
+            cur = [entry]
+            cur_len = elen
+        else:
+            cur.append(entry)
+            cur_len += elen
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _synthesize_brief(
+    app: App,
+    label: str,
+    entries: list[str],
+    *,
+    total_units: int,
+    control: JobControl | None = None,
+) -> BriefOut:
+    """Synthesize a BriefOut within a strict prompt char budget, using 2-level map-reduce when oversized."""
+    cancel_ev = control.abort_event if control is not None else None
+    llm_kw: dict[str, Any] = {}
+    if cancel_ev is not None:
+        llm_kw["cancel_event"] = cancel_ev
+
+    batches = _pack_entries(entries, max_chars=_BRIEF_MAX_CHARS)
+    if len(batches) <= 1:
+        listing = "\n\n".join(batches[0]) if batches else ""
+        return app.llm.json(
+            "fast",
+            BRIEF_SYSTEM.format(name=app.cfg.name),
+            f"Subject/Topic: {label} ({total_units} active units)\n\nUnits:\n\n{listing}",
+            BriefOut,
+            purpose="brief",
+            **llm_kw,
+        )
+
+    # Hierarchical map-reduce: summarize bounded chunks (capped at _BRIEF_MAX_MAP_BATCHES) then roll up.
+    selected_batches = batches[:_BRIEF_MAX_MAP_BATCHES]
+    digests: list[str] = []
+    for idx, batch in enumerate(selected_batches, 1):
+        if control is not None:
+            control.check_pause_or_abort()
+        sub = app.llm.json(
+            "fast",
+            BRIEF_SYSTEM.format(name=app.cfg.name),
+            (
+                f"Subject/Topic: {label} (section {idx}/{len(selected_batches)} of {total_units} active units)\n\n"
+                "Units:\n\n" + "\n\n".join(batch)
+            ),
+            BriefOut,
+            purpose="brief",
+            **llm_kw,
+        )
+        digests.append(f"## Section {idx}: {sub.title.strip() or label}\n{sub.summary.strip()}")
+
+    combined = "\n\n".join(digests)
+    if len(combined) > _BRIEF_MAX_CHARS:
+        combined = combined[: _BRIEF_MAX_CHARS - 1].rstrip() + "…"
+    return app.llm.json(
+        "fast",
+        BRIEF_SYSTEM.format(name=app.cfg.name),
+        (
+            f"Subject/Topic: {label} (synthesized overview covering {total_units} active units)\n\n"
+            f"Section summaries:\n\n{combined}"
+        ),
+        BriefOut,
+        purpose="brief",
+        **llm_kw,
+    )
+
+
+def _source_signature(refs: list[SourceRef]) -> list[tuple[str, str]]:
+    return sorted((s.doc_id, s.doc_hash) for s in refs)
+
+
 def refresh_briefs(
     app: App,
     subjects: set[str],
     *,
+    max_briefs: int | None = None,
     control: JobControl | None = None,
 ) -> tuple[list[KnowledgeUnit], int]:
-    """Rebuild subject overview briefs (`topic=''`) and per-topic briefs without mixing ACLs.
+    """Rebuild per-topic briefs first, then subject overview briefs (`topic=''`), without mixing ACLs.
 
+    Oversized subjects/topics automatically use bounded hierarchical synthesis (rolling up topic
+    briefs + prioritized units) so large corpora never overflow the LLM context window.
     Returns `(written_briefs, archived_count)` so callers commit even when briefs are only archived.
     """
     written: list[KnowledgeUnit] = []
     archived = 0
     cfg = app.cfg.sleep
-    cancel_ev = control.abort_event if control is not None else None
+    brief_cap = cfg.max_briefs_per_run if max_briefs is None else max(1, int(max_briefs))
     for subject in sorted(subjects):
         if control is not None:
             control.check_pause_or_abort()
-        if len(written) >= cfg.max_briefs_per_run:
+        if len(written) >= brief_cap:
             break
         all_units = app.index.list_units(
             subject=subject,
@@ -85,7 +195,7 @@ def refresh_briefs(
             for t in u.topics:
                 buckets[(t, acl_key)].append(u)
 
-        # Fetch all existing briefs for this subject once (reused for archiving + version bump).
+        # Fetch all existing briefs for this subject once (reused for archiving + version bump + roll-up).
         existing_briefs = {
             b.id: b
             for b in app.index.list_units(
@@ -101,10 +211,14 @@ def refresh_briefs(
                     _archive_brief(app, existing_brief)
                 archived += 1
 
-        for (topic, acl_key), units in sorted(buckets.items()):
+        # Build per-topic briefs BEFORE subject overview (`topic == ""`) so overviews can roll them up.
+        ordered_buckets = sorted(buckets.items(), key=lambda kv: (kv[0][0] == "", kv[0][0], kv[0][1]))
+        topic_briefs_by_acl: dict[tuple[str, ...], list[KnowledgeUnit]] = collections.defaultdict(list)
+
+        for (topic, acl_key), units in ordered_buckets:
             if control is not None:
                 control.check_pause_or_abort()
-            if len(written) >= cfg.max_briefs_per_run:
+            if len(written) >= brief_cap:
                 break
             bid = brief_id(subject, topic, acl_key)
             existing = existing_briefs.get(bid)
@@ -115,21 +229,64 @@ def refresh_briefs(
                     archived += 1
                 continue
 
-            units_sorted = sorted(units, key=lambda u: u.id)
-            listing = "\n\n".join(f"[{u.id}] ({u.kind.value}) {u.title}\n{u.body}" for u in units_sorted)
-            label = f"{subject} / {topic}" if topic else subject
-            llm_kw: dict[str, Any] = {}
-            if cancel_ev is not None:
-                llm_kw["cancel_event"] = cancel_ev
-            try:
-                out = app.llm.json(
-                    "fast",
-                    BRIEF_SYSTEM.format(name=app.cfg.name),
-                    f"Subject/Topic: {label}\n\nUnits:\n\n{listing}",
-                    BriefOut,
-                    purpose="brief",
-                    **llm_kw,
+            prioritized = _prioritize_units(units)
+            raw_entries = [_format_brief_entry(u) for u in prioritized]
+            raw_chars = sum(len(e) + 2 for e in raw_entries)
+
+            # For oversized subject overviews, roll up generated/existing topic briefs + top untopicked units.
+            used_topic_briefs: list[KnowledgeUnit] = []
+            if topic == "" and raw_chars > _BRIEF_MAX_CHARS:
+                avail_tb = list(topic_briefs_by_acl.get(acl_key, []))
+                if not avail_tb:
+                    avail_tb = [
+                        b
+                        for b in existing_briefs.values()
+                        if b.status == UnitStatus.ACTIVE and b.topics and tuple(sorted(b.acl)) == acl_key
+                    ]
+                if avail_tb:
+                    used_topic_briefs = sorted(avail_tb, key=lambda b: b.id)
+                    covered_topics = {t for tb in used_topic_briefs for t in tb.topics}
+                    untopicked = [u for u in prioritized if not any(t in covered_topics for t in u.topics)]
+                    entries = [_format_brief_entry(tb) for tb in used_topic_briefs]
+                    entries.extend(_format_brief_entry(u) for u in untopicked[:40])
+                else:
+                    entries = raw_entries
+            else:
+                entries = raw_entries
+
+            # Build bounded, deterministic source refs (topic briefs + top prioritized units).
+            source_units: list[KnowledgeUnit] = list(used_topic_briefs)
+            seen_src_ids = {u.id for u in source_units}
+            for u in prioritized:
+                if len(source_units) >= _BRIEF_MAX_SOURCES:
+                    break
+                if u.id not in seen_src_ids:
+                    source_units.append(u)
+                    seen_src_ids.add(u.id)
+            source_refs = [
+                SourceRef(
+                    doc_id=f"unit:{u.id}",
+                    doc_hash=f"v{u.version}",
+                    uri=f"unit:{u.id}",
+                    title=u.title,
                 )
+                for u in sorted(source_units, key=lambda u: u.id)
+            ]
+
+            # Skip unchanged clean briefs to avoid redundant LLM calls.
+            if (
+                existing is not None
+                and existing.status == UnitStatus.ACTIVE
+                and not existing.dirty
+                and _source_signature(existing.sources) == _source_signature(source_refs)
+            ):
+                if topic:
+                    topic_briefs_by_acl[acl_key].append(existing)
+                continue
+
+            label = f"{subject} / {topic}" if topic else subject
+            try:
+                out = _synthesize_brief(app, label, entries, total_units=len(units), control=control)
             except LLMCancelled:
                 raise
             except LLMError as e:
@@ -145,15 +302,7 @@ def refresh_briefs(
                 body=_render_brief_body(out),
                 subject=subject,
                 topics=[topic] if topic else [],
-                sources=[
-                    SourceRef(
-                        doc_id=f"unit:{u.id}",
-                        doc_hash=f"v{u.version}",
-                        uri=f"unit:{u.id}",
-                        title=u.title,
-                    )
-                    for u in units_sorted
-                ],
+                sources=source_refs,
                 status=UnitStatus.ACTIVE,
                 dirty=False,
                 acl=list(acl_key),
@@ -164,6 +313,9 @@ def refresh_briefs(
             )
             with app.lock():
                 app.save_unit(unit)
+            existing_briefs[bid] = unit
+            if topic:
+                topic_briefs_by_acl[acl_key].append(unit)
             written.append(unit)
     return written, archived
 

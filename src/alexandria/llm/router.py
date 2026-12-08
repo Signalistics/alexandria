@@ -69,8 +69,16 @@ class LLM(Protocol):
     def model_id(self, role: str, purpose: str) -> str: ...
 
 
+_MODEL_UNAVAILABLE_MARKERS = (
+    "model not currently loaded",
+    "model_not_found",
+    "model is loading",
+    "no model loaded",
+)
+
+
 def is_outage(err: LLMError) -> bool:
-    """True when the LLM provider appears unreachable/down (not an isolated slow-prompt timeout)."""
+    """True when the LLM provider is unreachable/down or its model is unloaded (not an isolated timeout)."""
     if isinstance(err, LLMTimeout):
         return False
     if isinstance(err.__cause__, httpx.ReadTimeout):
@@ -78,7 +86,10 @@ def is_outage(err: LLMError) -> bool:
     if isinstance(err.__cause__, httpx.TransportError):
         return True
     msg = str(err)
-    return any(needle in msg for needle in ("cannot reach", "returned HTTP 502", "returned HTTP 503"))
+    low = msg.lower()
+    if any(needle in msg for needle in ("cannot reach", "returned HTTP 502", "returned HTTP 503")):
+        return True
+    return "returned http 404" in low and any(m in low for m in _MODEL_UNAVAILABLE_MARKERS)
 
 
 def _sleep_cancelable(delay: float, cancel_event: threading.Event | None) -> None:

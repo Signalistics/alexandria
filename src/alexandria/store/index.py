@@ -1105,6 +1105,10 @@ class Index:
         subject: str | None = None,
         kinds: Sequence[str] | None = None,
         statuses: Sequence[str] | None = None,
+        dirty_only: bool = False,
+        query: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
     ) -> list[KnowledgeUnit]:
         sql = "SELECT data, dirty FROM units WHERE 1=1"
         params: list[Any] = []
@@ -1119,7 +1123,16 @@ class Index:
             placeholders = ",".join("?" for _ in statuses)
             sql += f" AND status IN ({placeholders})"
             params.extend(statuses)
-        sql += " ORDER BY updated_at DESC"
+        if dirty_only:
+            sql += " AND dirty=1"
+        if query and query.strip():
+            like = f"%{query.strip().lower()}%"
+            sql += " AND (LOWER(title) LIKE ? OR LOWER(topics) LIKE ? OR LOWER(data) LIKE ?)"
+            params.extend([like, like, like])
+        sql += " ORDER BY updated_at DESC, id ASC"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([max(1, int(limit)), max(0, int(offset))])
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         out: list[KnowledgeUnit] = []
@@ -1128,6 +1141,42 @@ class Index:
             u.dirty = bool(r["dirty"])
             out.append(u)
         return out
+
+    def subjects_needing_briefs(self, min_units: int = 2) -> set[str]:
+        """Return subjects with >= `min_units` active non-brief units that lack a clean active overview brief."""
+        with self._lock:
+            eligible = {
+                str(r["subject"])
+                for r in self._conn.execute(
+                    "SELECT subject FROM units WHERE status='active' AND kind != 'brief' "
+                    "GROUP BY subject HAVING COUNT(*) >= ?",
+                    (max(1, int(min_units)),),
+                ).fetchall()
+            }
+            clean_briefs = {
+                str(r["subject"])
+                for r in self._conn.execute(
+                    "SELECT DISTINCT subject FROM units WHERE status='active' AND kind='brief' "
+                    "AND dirty=0 AND topics='[]'"
+                ).fetchall()
+            }
+        return eligible - clean_briefs
+
+    def units_missing_probes(self, limit: int = 100) -> list[str]:
+        """Return active non-brief unit IDs that do not yet have an active probe for their current version."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT u.id FROM units u
+                LEFT JOIN probes p
+                  ON p.unit_id = u.id AND p.unit_version = u.version AND p.active = 1
+                WHERE u.status = 'active' AND u.kind != 'brief' AND p.id IS NULL
+                ORDER BY u.updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [str(r["id"]) for r in rows]
 
     def units_citing_document(self, doc_id: str) -> list[KnowledgeUnit]:
         with self._lock:
@@ -1910,6 +1959,49 @@ class Index:
                 for r in callers
             ],
         }
+
+    def prune_maintenance(
+        self,
+        *,
+        llm_cache_days: int = 30,
+        llm_cache_max_rows: int = 5000,
+        keep_sleep_runs: int = 50,
+        log_days: int = 30,
+        vacuum: bool = False,
+    ) -> dict[str, int]:
+        """Prune stale cache entries, old sleep_run history, and telemetry logs; optionally VACUUM."""
+        import datetime as dt
+
+        now = utcnow()
+        cache_cutoff = (now - dt.timedelta(days=max(0, llm_cache_days))).isoformat()
+        log_cutoff = (now - dt.timedelta(days=max(0, log_days))).isoformat()
+        removed = {"llm_cache": 0, "sleep_runs": 0, "call_log": 0, "unit_usage": 0}
+        with self.tx() as conn:
+            c1 = conn.execute("DELETE FROM llm_cache WHERE created_at < ?", (cache_cutoff,)).rowcount
+            removed["llm_cache"] += max(0, int(c1))
+            if llm_cache_max_rows >= 0:
+                c2 = conn.execute(
+                    "DELETE FROM llm_cache WHERE key NOT IN "
+                    "(SELECT key FROM llm_cache ORDER BY created_at DESC LIMIT ?)",
+                    (int(llm_cache_max_rows),),
+                ).rowcount
+                removed["llm_cache"] += max(0, int(c2))
+            if keep_sleep_runs >= 0:
+                c3 = conn.execute(
+                    "DELETE FROM sleep_runs WHERE status != 'running' AND id NOT IN "
+                    "(SELECT id FROM sleep_runs ORDER BY started_at DESC LIMIT ?)",
+                    (int(keep_sleep_runs),),
+                ).rowcount
+                removed["sleep_runs"] = max(0, int(c3))
+            c4 = conn.execute("DELETE FROM call_log WHERE ts < ?", (log_cutoff,)).rowcount
+            removed["call_log"] = max(0, int(c4))
+            c5 = conn.execute("DELETE FROM unit_usage WHERE ts < ?", (log_cutoff,)).rowcount
+            removed["unit_usage"] = max(0, int(c5))
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if vacuum:
+                self._conn.execute("VACUUM")
+        return removed
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

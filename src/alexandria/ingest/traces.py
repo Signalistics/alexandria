@@ -92,14 +92,15 @@ def condense_messages(messages: Iterable[Mapping[str, Any]]) -> list[str]:
                 text = _clean(str(b.get("text", "")))
                 if text:
                     turns.append(_indent_turn(USER if role == "user" else AGENT, text))
-            elif kind == "tool_use":
+            elif kind in ("tool_use", "toolCall"):
                 name = str(b.get("name", "tool"))
                 tool_names[str(b.get("id", ""))] = name
-                turns.append(f"{AGENT} used {name}: {_short(b.get('input', {}), 200)}")
-            elif kind == "tool_result" and b.get("is_error"):
-                name = tool_names.get(str(b.get("tool_use_id", "")), "tool")
+                args = b.get("input") if "input" in b else b.get("arguments", {})
+                turns.append(f"{AGENT} used {name}: {_short(args, 200)}")
+            elif kind in ("tool_result", "toolResult") and (b.get("is_error") or b.get("isError")):
+                name = tool_names.get(str(b.get("tool_use_id") or b.get("toolCallId") or ""), "tool")
                 turns.append(f"TOOL ERROR ({name}): {_short(_result_text(b.get('content')), 400)}")
-        if role == "tool" and m.get("is_error"):
+        if role in ("tool", "toolResult") and (m.get("is_error") or m.get("isError")):
             turns.append(f"TOOL ERROR: {_short(m.get('content', ''), 400)}")
     return turns
 
@@ -226,8 +227,20 @@ register_trace_parser("omp", parse_omp)
 register_trace_parser("messages", parse_messages)
 
 
+_AGY_TYPES = frozenset({"USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "GENERIC"})
+_CLAUDE_META_TYPES = frozenset(
+    {"last-prompt", "session-owner", "file-history-snapshot", "queue-operation", "permission-mode", "progress"}
+)
+_OMP_META_TYPES = frozenset({"title", "session", "model_change", "thinking_level_change", "session_info"})
+
+
 def parse_transcript(raw: str, fmt: str = "auto") -> tuple[list[str], datetime.datetime | None]:
-    """Auto-detect or dispatch transcript parsing across registered parsers."""
+    """Auto-detect or dispatch transcript parsing across registered parsers.
+
+    Scans up to the first 40 non-empty JSONL lines instead of only line 1 so metadata headers
+    (e.g. Claude Code `last-prompt`/`session-owner` or OMP `title`/`model_change`) never cause
+    real sessions to fall through as unstructured text.
+    """
     if fmt != "auto" and fmt in _PARSERS:
         return _PARSERS[fmt](raw)
     stripped = raw.strip()
@@ -235,20 +248,39 @@ def parse_transcript(raw: str, fmt: str = "auto") -> tuple[list[str], datetime.d
         return [], None
     if stripped.startswith("["):
         return parse_messages(raw)
-    first = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
-    try:
-        ev = json.loads(first)
-    except json.JSONDecodeError:
-        return [_clean(raw)], None
-    if isinstance(ev, dict):
-        if "step_index" in ev or ev.get("type") in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE"):
-            return parse_antigravity(raw)
-        if ev.get("type") in ("user", "assistant", "summary") and "message" in ev:
-            return parse_claude_code(raw)
-        if ev.get("type") in ("session", "message"):
-            return parse_omp(raw)
-        if "role" in ev:
-            return parse_messages(raw)
+
+    saw_json = False
+    saw_role = False
+    scanned = 0
+    for ln in raw.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            ev = json.loads(ln)
+        except json.JSONDecodeError:
+            if not saw_json:
+                return [_clean(raw)], None
+            continue
+        saw_json = True
+        scanned += 1
+        if isinstance(ev, dict):
+            ev_type = ev.get("type")
+            if "step_index" in ev or ev_type in _AGY_TYPES:
+                return parse_antigravity(raw)
+            if ev_type in _CLAUDE_META_TYPES or (
+                ev_type in ("user", "assistant", "summary") and ("message" in ev or "sessionId" in ev or "uuid" in ev)
+            ):
+                return parse_claude_code(raw)
+            if ev_type in _OMP_META_TYPES or (ev_type == "message" and isinstance(ev.get("message"), dict)):
+                return parse_omp(raw)
+            if "role" in ev:
+                saw_role = True
+        if scanned >= 40:
+            break
+
+    if saw_role:
+        return parse_messages(raw)
     return [_clean(raw)], None
 
 

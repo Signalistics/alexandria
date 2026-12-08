@@ -77,28 +77,51 @@ class Consolidator:
     def __init__(self, app: App, run_id: str) -> None:
         self.app = app
         self.run_id = run_id
+        self._lock = threading.RLock()
         self.working: dict[str, KnowledgeUnit] = {}
         self.vectors: dict[str, Vector] = {}
         self.pending_owner: dict[str, str] = {}
 
     def current(self, unit_id: str) -> KnowledgeUnit | None:
-        return self.working.get(unit_id) or self.app.index.get_unit(unit_id)
+        with self._lock:
+            u = self.working.get(unit_id)
+        return u if u is not None else self.app.index.get_unit(unit_id)
 
     def related(self, cand: Candidate) -> list[tuple[KnowledgeUnit, float]]:
         cfg = self.app.cfg.sleep
         qv = self.app.embedder.embed([f"{cand.title}\n{cand.body}"])[0]
         scored: dict[str, float] = {}
-        for h in self.app.vectors.search(
+        # Prefer same-subject candidates first to avoid noisy cross-project comparisons & prompt bloat.
+        same_hits = self.app.vectors.search(
             "unit",
             qv,
             [ADMIN],
             limit=cfg.similar_k * 3,
             min_similarity=cfg.similarity_floor,
-            filters=SearchFilters(layer="units"),
-        ):
+            filters=SearchFilters(layer="units", subject=cand.subject),
+        )
+        for h in same_hits:
             scored[h.id] = h.similarity
-        for uid, vec in self.vectors.items():
-            scored[uid] = max(scored.get(uid, -1.0), float(vec @ qv))
+        cross_floor = max(cfg.similarity_floor, cfg.merge_similarity + 0.25, 0.55)
+        if len(scored) < cfg.similar_k:
+            for h in self.app.vectors.search(
+                "unit",
+                qv,
+                [ADMIN],
+                limit=cfg.similar_k * 2,
+                min_similarity=cross_floor,
+                filters=SearchFilters(layer="units"),
+            ):
+                scored[h.id] = max(scored.get(h.id, -1.0), h.similarity)
+        with self._lock:
+            working_snap = dict(self.working)
+            vec_snap = dict(self.vectors)
+        for uid, vec in vec_snap.items():
+            u_work = working_snap.get(uid)
+            sim_val = float(vec @ qv)
+            min_req = cfg.similarity_floor if (u_work is not None and u_work.subject == cand.subject) else cross_floor
+            if sim_val >= min_req:
+                scored[uid] = max(scored.get(uid, -1.0), sim_val)
         if cand.target_hint:
             scored[cand.target_hint] = 1.0
 
@@ -107,12 +130,12 @@ class Consolidator:
             for uid, sim in sorted(scored.items(), key=lambda kv: -kv[1])
             if sim >= cfg.similarity_floor or uid == cand.target_hint
         ]
-        missing = [uid for uid, _ in ranked if uid not in self.working]
+        missing = [uid for uid, _ in ranked if uid not in working_snap]
         fetched = self.app.index.units_by_id(missing) if missing else {}
 
         out: list[tuple[KnowledgeUnit, float]] = []
         for uid, sim in ranked:
-            u = self.working.get(uid) or fetched.get(uid)
+            u = working_snap.get(uid) or fetched.get(uid)
             if u is None or u.status != UnitStatus.ACTIVE or u.kind == UnitKind.BRIEF:
                 continue
             # Strict cross-ACL isolation: never feed a narrower/disjoint unit into a candidate's LLM prompt.
@@ -126,21 +149,24 @@ class Consolidator:
     def record(self, change: Change) -> None:
         u = change.unit
         pending = change.needs_review and change.op != Op.NOOP
-        if change.op in (Op.ADD, Op.MERGE, Op.UPDATE, Op.SUPERSEDE) and u is not None:
-            self._put(u)
-            if pending:
-                self.pending_owner[u.id] = change.id
-        if change.op == Op.SUPERSEDE and u is not None:
-            for tid in change.target_ids:
-                old = self.current(tid)
-                if old is not None:
-                    self._put(old.model_copy(update={"status": UnitStatus.SUPERSEDED, "superseded_by": u.id}))
-                    if pending:
-                        self.pending_owner[tid] = change.id
+        with self._lock:
+            if change.op in (Op.ADD, Op.MERGE, Op.UPDATE, Op.SUPERSEDE) and u is not None:
+                self._put(u)
+                if pending:
+                    self.pending_owner[u.id] = change.id
+            if change.op == Op.SUPERSEDE and u is not None:
+                for tid in change.target_ids:
+                    old = self.current(tid)
+                    if old is not None:
+                        self._put(old.model_copy(update={"status": UnitStatus.SUPERSEDED, "superseded_by": u.id}))
+                        if pending:
+                            self.pending_owner[tid] = change.id
 
     def _put(self, u: KnowledgeUnit) -> None:
-        self.working[u.id] = u
-        self.vectors[u.id] = self.app.embedder.embed([u.embed_text()])[0]
+        vec = self.app.embedder.embed([u.embed_text()])[0]
+        with self._lock:
+            self.working[u.id] = u
+            self.vectors[u.id] = vec
 
     def _change(
         self,
@@ -167,11 +193,12 @@ class Consolidator:
             c.rationale = (
                 "QUARANTINED: source contains text addressed to AI systems (possible prompt injection). " + c.rationale
             )
-        for t in targets:
-            owner = self.pending_owner.get(t.id)
-            if owner is not None:
-                c.depends_on = owner
-                break
+        with self._lock:
+            for t in targets:
+                owner = self.pending_owner.get(t.id)
+                if owner is not None:
+                    c.depends_on = owner
+                    break
         return c
 
     def decide(self, cand: Candidate, *, cancel_event: threading.Event | None = None) -> Change:
@@ -216,14 +243,26 @@ class Consolidator:
         )
         op = Op(out.op)
         targets = [by_id[t] for t in dict.fromkeys(out.target_ids) if t in by_id]
+        target_id_set = {t.id for t in targets}
+        # Validated premise dependencies: only retrieved visible units, never self-referencing targets.
+        inferred_deps = [
+            dep_id
+            for dep_id in dict.fromkeys(getattr(out, "depends_on", []) or [])
+            if dep_id in by_id and dep_id not in target_id_set
+        ][:6]
         rationale = out.rationale.strip()
         conf = min(1.0, max(0.0, out.confidence)) * 0.5 + cand.confidence * 0.5
         sim_of = {u.id: s for u, s in related}
 
+        def _cand_unit() -> KnowledgeUnit:
+            u = cand.to_unit()
+            merged_deps = [d for d in _union(u.depends_on, inferred_deps) if d != u.id]
+            return u.model_copy(update={"depends_on": merged_deps}) if merged_deps != u.depends_on else u
+
         if op in (Op.MERGE, Op.UPDATE) and not targets:
             return self._change(
                 Op.ADD,
-                cand.to_unit(),
+                _cand_unit(),
                 cand,
                 [],
                 f"model chose {op.value} without naming a target; kept separate. {rationale}",
@@ -238,7 +277,7 @@ class Consolidator:
             if sim_of.get(targets[0].id, 0.0) < floor:
                 return self._change(
                     Op.ADD,
-                    cand.to_unit(),
+                    _cand_unit(),
                     cand,
                     [],
                     f"similarity {sim_of.get(targets[0].id, 0.0):.2f} < {floor}; kept separate. {rationale}",
@@ -248,7 +287,7 @@ class Consolidator:
             draft = cand.to_unit().model_copy(update={"status": UnitStatus.DRAFT})
             return self._change(Op.NOOP, draft, cand, targets, rationale, conf)
         if op == Op.ADD:
-            return self._change(Op.ADD, cand.to_unit(), cand, [], rationale, conf)
+            return self._change(Op.ADD, _cand_unit(), cand, [], rationale, conf)
 
         target = targets[0]
 
@@ -322,7 +361,9 @@ class Consolidator:
                 and all(s.trust == TrustLevel.INTERNAL for s in cand.sources)
                 and cand_doc_ids.issubset(target_internal_doc_ids)
             )
-            shared_nodes, anc_overflow = shares_ancestry(self.app, cand, target, working=self.working)
+            with self._lock:
+                working_snap = dict(self.working)
+            shared_nodes, anc_overflow = shares_ancestry(self.app, cand, target, working=working_snap)
             has_non_author_overlap = anc_overflow or any(not n.startswith("author:") for n in shared_nodes)
             has_untrusted_source = any(s.trust != TrustLevel.INTERNAL for s in cand.sources)
             is_non_independent = has_non_author_overlap or (has_untrusted_source and bool(shared_nodes))
@@ -335,6 +376,9 @@ class Consolidator:
                 merge_rationale = (
                     f"non-independent corroboration (shared ancestry: {anc_preview}); held for review. {rationale}"
                 )
+            merged_deps = [
+                d for d in _union(target.depends_on, _union(cand.depends_on, inferred_deps)) if d != target.id
+            ]
             unit = target.model_copy(
                 update={
                     "title": (out.title or "").strip() or target.title if op == Op.UPDATE else target.title,
@@ -342,7 +386,7 @@ class Consolidator:
                     "sources": _merge_sources(target.sources, cand.sources),
                     "topics": _union(target.topics, cand.topics)[:5],
                     "entities": _union(target.entities, cand.entities)[:15],
-                    "depends_on": _union(target.depends_on, cand.depends_on),
+                    "depends_on": merged_deps,
                     "confidence": (
                         target.confidence if is_non_independent else max(target.confidence, cand.confidence)
                     ),
@@ -360,10 +404,12 @@ class Consolidator:
             chg = self._change(op, unit, cand, [target], merge_rationale, conf)
             if flag_shared_ancestry:
                 chg.shared_ancestry = True
+            if is_same_internal_doc and not flag_shared_ancestry:
+                chg.same_doc_refinement = True
             return chg
 
         # SUPERSEDE or CONTRADICT
-        challenger = cand.to_unit()
+        challenger = _cand_unit()
         if out.title and out.title.strip():
             challenger.title = out.title.strip()
         if op == Op.SUPERSEDE:

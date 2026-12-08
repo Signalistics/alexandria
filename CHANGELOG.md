@@ -2,6 +2,49 @@
 
 All notable changes to Alexandria Engine are documented in this file.
 
+## [0.1.2] - 2026-12-08
+
+### Added
+- **Hierarchical Bounded Topic Briefs (`alexandria.sleep.anticipate`):** builds per-topic briefs
+  before subject overviews, rolls up topic briefs + prioritized units via 2-level map-reduce when
+  large subjects exceed prompt budgets, bounds stored `sources` refs, and skips regenerating
+  unchanged clean briefs.
+- **Premise Dependency Extraction (`depends_on`):** consolidation prompts & schemas now emit
+  validated, cycle-safe, ACL-monotone `depends_on` links between Layer 2 units so transitive dirty
+  cascades activate automatically in production.
+- **Filtered Review Queue Bulk Actions & Stale Sweep (`alexandria.sleep.review`, `/api/changes/*`,
+  `alexandria review`):** added `subject`/`op`/`min_confidence` filtering on `bulk-approve`, new
+  `POST /api/changes/bulk-reject` (`alexandria review bulk-reject`), and
+  `POST /api/changes/sweep-stale` (`alexandria review sweep-stale`), wired into the Web UI Inbox.
+- **Guarded Same-Doc Internal `UPDATE` Auto-Apply (`review.auto_apply_same_doc_updates`):** allows
+  multi-chunk refinements from the same internal `AUTO` document that pass all safety guards to
+  auto-apply without creating deep serial `depends_on` review queues (toggleable live in Settings).
+- **Paginated `/api/units` & Knowledge UI:** added `limit`, `offset`, `dirty_only`, `q`, and
+  `X-Total-Count` response header to `GET /api/units` with debounced server-side search and
+  Load More pagination in the Web UI.
+- **Database Maintenance (`alexandria prune`) & Vault `bucket_overrides`:** prune old `llm_cache`,
+  `sleep_runs`, and log tables with WAL checkpoint + optional `VACUUM`; map custom vault folders to
+  lifecycle buckets via `sources[].bucket_overrides`.
+- **FastEmbed Thread Cap & Telemetry Guards:** added `embedding.threads` and `reranker.threads`
+  (default `4`) and set `HF_HUB_DISABLE_XET=1` / `HF_HUB_DISABLE_TELEMETRY=1` / `DO_NOT_TRACK=1`.
+
+### Fixed
+- **Catch-Up Final Pass Briefs & Probes (`alexandria.jobs`, `alexandria.sleep.cycle`):** Catch-Up
+  now accumulates `touched_subjects` and `touched_units` across waves, includes subjects missing
+  clean briefs and a bounded batch of units missing probes (surviving mid-catchup restarts), and
+  runs a dedicated `max_chunks=0` finalization pass.
+- **Multi-Line JSONL Trace Auto-Detection (`alexandria.ingest.traces`):** `parse_transcript` now
+  scans up to 40 JSON lines instead of only line 1, fixing silent skipping of Claude Code logs
+  starting with `last-prompt`/`session-owner` and OMP logs starting with `title`/`model_change`,
+  and adds `toolCall`/`toolResult` support.
+- **Model-Unloaded HTTP 404 Outage Detection (`alexandria.llm.router`):** `is_outage()` now
+  recognizes HTTP 404 `model not currently loaded` / `model_not_found` responses so Catch-Up enters
+  `waiting_llm` backoff instead of failing every batch.
+- **Consolidation Speed & Determinism:** scoped `Consolidator.related()` to same-subject units
+  first (with a stricter cross-subject floor) and added thread-safe concurrent consolidation across
+  disjoint subjects within a batch.
+- Removed duplicate `_as_datetime` definition in `alexandria.ingest.vault`.
+
 ## [0.1.1] - 2026-12-06
 
 ### Added
