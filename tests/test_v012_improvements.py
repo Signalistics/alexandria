@@ -478,3 +478,14 @@ def test_bucket_overrides_and_db_prune_maintenance(tmp_path: Path) -> None:
         assert removed["call_log"] == 1
     finally:
         app.close()
+
+
+def test_consolidation_schema_is_static_across_valid_id_sets() -> None:
+    from alexandria.sleep.prompts import ConsolidationOutBase, consolidation_schema
+
+    s1 = consolidation_schema(["ku_a", "ku_b"])
+    s2 = consolidation_schema(["ku_c", "ku_d", "ku_e"])
+    assert s1 is ConsolidationOutBase
+    assert s2 is ConsolidationOutBase
+    assert s1.model_json_schema() == s2.model_json_schema()
+

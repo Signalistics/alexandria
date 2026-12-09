@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field
 
 MAX_CANDIDATES = 12
 
@@ -35,25 +35,26 @@ class ExtractionOut(BaseModel):
 
 class ConsolidationOutBase(BaseModel):
     op: Literal["ADD", "MERGE", "UPDATE", "SUPERSEDE", "CONTRADICT", "NOOP"]
-    target_ids: list[str] = Field(default_factory=list)
-    depends_on: list[str] = Field(default_factory=list)
+    target_ids: list[str] = Field(
+        default_factory=list,
+        description="Existing unit IDs targeted by MERGE/UPDATE/SUPERSEDE/CONTRADICT/NOOP (must appear in `existing`).",
+    )
+    depends_on: list[str] = Field(
+        default_factory=list,
+        description="Prerequisite existing unit IDs from `existing` (never list a unit from `target_ids`).",
+    )
     title: str | None = None
     body: str | None = None
     rationale: str = ""
     confidence: float = 0.8
 
 
-def consolidation_schema(valid_ids: list[str]) -> type[ConsolidationOutBase]:
-    """Build a schema whose `target_ids` and `depends_on` enums are strictly limited to retrieved unit IDs."""
-    if not valid_ids:
-        return ConsolidationOutBase
-    id_lit = Literal[tuple(valid_ids)]  # type: ignore[valid-type]
-    return create_model(
-        "ConsolidationOut",
-        __base__=ConsolidationOutBase,
-        target_ids=(list[id_lit], Field(default_factory=list)),  # type: ignore[valid-type]
-        depends_on=(list[id_lit], Field(default_factory=list)),  # type: ignore[valid-type]
-    )
+def consolidation_schema(_valid_ids: list[str] | None = None) -> type[ConsolidationOutBase]:
+    """Return the static consolidation schema so server grammar and prefix caches hit across calls.
+
+    `Consolidator.decide` validates `target_ids` and `depends_on` against the retrieved `by_id` map.
+    """
+    return ConsolidationOutBase
 
 
 class BriefOut(BaseModel):
@@ -103,6 +104,7 @@ CONSOLIDATE_SYSTEM = (
     "- SUPERSEDE: newer evidence replaces an older unit whose truth changed.\n"
     "- CONTRADICT: irreconcilable disagreement that a human must resolve.\n"
     "- NOOP: already fully captured with no new value.\n"
+    "Only use exact unit IDs from the provided `existing` list for `target_ids` and `depends_on`.\n"
     "If the candidate builds directly on an existing unit as a prerequisite premise/rule/policy, "
     "list that unit's ID in `depends_on` (never list the unit being merged/updated itself; leave empty if none).\n"
     "Never drop concrete numbers or dates when merging or updating."
