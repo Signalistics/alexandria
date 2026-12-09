@@ -87,9 +87,15 @@ class Consolidator:
             u = self.working.get(unit_id)
         return u if u is not None else self.app.index.get_unit(unit_id)
 
-    def related(self, cand: Candidate) -> list[tuple[KnowledgeUnit, float]]:
+    def related(
+        self,
+        cand: Candidate,
+        *,
+        qv: Vector | None = None,
+    ) -> list[tuple[KnowledgeUnit, float]]:
         cfg = self.app.cfg.sleep
-        qv = self.app.embedder.embed([f"{cand.title}\n{cand.body}"])[0]
+        if qv is None:
+            qv = self.app.embedder.embed([f"{cand.title}\n{cand.body}"])[0]
         scored: dict[str, float] = {}
         # Prefer same-subject candidates first to avoid noisy cross-project comparisons & prompt bloat.
         same_hits = self.app.vectors.search(
@@ -201,8 +207,125 @@ class Consolidator:
                     break
         return c
 
-    def decide(self, cand: Candidate, *, cancel_event: threading.Event | None = None) -> Change:
-        related = self.related(cand)
+    def related_cutoff(
+        self,
+        cand_subject: str,
+        other_subject: str,
+        related: list[tuple[KnowledgeUnit, float]],
+    ) -> float:
+        """Minimum cosine similarity needed for a new unit to enter `cand`'s top-k `related` set."""
+        cfg = self.app.cfg.sleep
+        cross_floor = max(cfg.similarity_floor, cfg.merge_similarity + 0.25, 0.55)
+        base_floor = cfg.similarity_floor if cand_subject == other_subject else cross_floor
+        if len(related) >= cfg.similar_k:
+            return max(base_floor, min(sim for _, sim in related))
+        return base_floor
+
+    def snapshot_versions(
+        self,
+        related: list[tuple[KnowledgeUnit, float]],
+    ) -> dict[str, tuple[int, UnitStatus]]:
+        return {u.id: (u.version, u.status) for u, _ in related}
+
+    def pick_independent_wave(
+        self,
+        pending: list[tuple[Candidate, Vector]],
+        max_width: int,
+    ) -> tuple[
+        list[tuple[Candidate, Vector, list[tuple[KnowledgeUnit, float]]]],
+        list[tuple[Candidate, Vector]],
+    ]:
+        """Select up to `max_width` non-conflicting candidates while preserving causal order.
+
+        Two candidates conflict if one could plausibly displace a slot in the other's top-k
+        `related` list, share the same top retrieved unit, or share an explicit `target_hint`.
+        """
+        wave: list[tuple[Candidate, Vector, list[tuple[KnowledgeUnit, float]]]] = []
+        wave_top1: list[str | None] = []
+        wave_ids: list[set[str]] = []
+        deferred: list[tuple[Candidate, Vector]] = []
+        deferred_meta: list[tuple[Candidate, Vector, str | None, set[str]]] = []
+        llm_slots = 0
+
+        def _conflicts(
+            cand_a: Candidate,
+            qv_a: Vector,
+            top1_a: str | None,
+            ids_a: set[str],
+            cand_b: Candidate,
+            qv_b: Vector,
+            rel_b: list[tuple[KnowledgeUnit, float]],
+            top1_b: str | None,
+            ids_b: set[str],
+        ) -> bool:
+            if cand_a.target_hint and (cand_a.target_hint == cand_b.target_hint or cand_a.target_hint in ids_b):
+                return True
+            if cand_b.target_hint and cand_b.target_hint in ids_a:
+                return True
+            if top1_a is not None and top1_a == top1_b:
+                return True
+            sim = float(qv_a @ qv_b)
+            return sim >= self.related_cutoff(cand_b.subject, cand_a.subject, rel_b)
+
+        for idx, (cand, qv) in enumerate(pending):
+            if llm_slots >= max_width:
+                deferred.extend(pending[idx:])
+                break
+            rel = self.related(cand, qv=qv)
+            top1 = rel[0][0].id if rel else None
+            rel_ids = {u.id for u, _ in rel}
+
+            blocked = any(
+                _conflicts(wc, wv, wt1, wids, cand, qv, rel, top1, rel_ids)
+                for (wc, wv, _wrel), wt1, wids in zip(wave, wave_top1, wave_ids, strict=True)
+            ) or any(
+                _conflicts(dc, dv, dt1, dids, cand, qv, rel, top1, rel_ids)
+                for dc, dv, dt1, dids in deferred_meta
+            )
+            if blocked:
+                deferred.append((cand, qv))
+                deferred_meta.append((cand, qv, top1, rel_ids))
+                continue
+
+            wave.append((cand, qv, rel))
+            wave_top1.append(top1)
+            wave_ids.append(rel_ids)
+            if rel:
+                llm_slots += 1
+
+        return wave, deferred
+
+    def has_wave_conflict(
+        self,
+        cand: Candidate,
+        qv: Vector,
+        related: list[tuple[KnowledgeUnit, float]],
+        snap_versions: dict[str, tuple[int, UnitStatus]],
+        wave_recorded: list[tuple[KnowledgeUnit, Vector]],
+    ) -> bool:
+        """Exact commit-time serializability check for a candidate decided concurrently in a wave."""
+        for uid, (ver, status) in snap_versions.items():
+            cur = self.current(uid)
+            if cur is None or cur.version != ver or cur.status != status:
+                return True
+        for new_u, new_vec in wave_recorded:
+            if new_u.status != UnitStatus.ACTIVE or new_u.kind == UnitKind.BRIEF:
+                continue
+            if not (acl_mod.covers(new_u.acl, cand.acl) or acl_mod.same_audience(new_u.acl, cand.acl)):
+                continue
+            if float(new_vec @ qv) >= self.related_cutoff(cand.subject, new_u.subject, related):
+                return True
+        return False
+
+    def decide(
+        self,
+        cand: Candidate,
+        *,
+        cancel_event: threading.Event | None = None,
+        related: list[tuple[KnowledgeUnit, float]] | None = None,
+    ) -> Change:
+        if related is None:
+            related = self.related(cand)
         if not related:
             return self._change(Op.ADD, cand.to_unit(), cand, [], "nothing similar in distilled store", cand.confidence)
 

@@ -489,3 +489,141 @@ def test_consolidation_schema_is_static_across_valid_id_sets() -> None:
     assert s2 is ConsolidationOutBase
     assert s1.model_json_schema() == s2.model_json_schema()
 
+
+def test_parallel_wave_consolidation_runs_independent_same_subject_candidates_concurrently(tmp_path: Path) -> None:
+    """Disjoint same-subject candidates execute concurrently in one wave while conflicting ones serialize."""
+    import threading
+    import time
+
+    from alexandria.ingest.wake import run_wake
+    from alexandria.sleep.cycle import run_sleep
+    from alexandria.sleep.prompts import CandidateOut, ConsolidationOutBase, EvidenceOut, ExtractionOut
+
+    vault = tmp_path / "vault"
+    (vault / "general" / "reference").mkdir(parents=True)
+    (vault / "general" / "reference" / "mix.md").write_text(
+        "# Mixed facts\n\n"
+        "Photovoltaic inverters achieve ninety eight percent DC efficiency. "
+        "Artisan bread dough ferments best at twenty four celsius hydration. "
+        "Hydrophones detect underwater acoustic reflections across deep trenches. "
+        "Japanese maple saplings thrive with careful autumn branch trimming.\n",
+        encoding="utf-8",
+    )
+
+    cfg = Config(
+        name="TestKB",
+        data_dir=str(tmp_path / "data"),
+        sources=[SourceConfig(name="vault", type="vault", path=str(vault))],
+    )
+    cfg.config_dir = tmp_path
+    cfg.sleep.concurrency = 4
+    cfg.sleep.batch_chunks = 6
+
+    # Distinct seed units so each independent candidate has its own top-1 match (triggers LLM consolidate).
+    seeds = [
+        ("seed_alpha", "Solar panel inverter voltage", "Photovoltaic inverters regulate rooftop DC voltage."),
+        ("seed_beta", "Sourdough starter hydration", "Artisan bread dough ferments at seventy percent hydration."),
+        ("seed_gamma", "Submarine sonar acoustics", "Hydrophones measure underwater acoustic reflections accurately."),
+        ("seed_delta", "Bonsai maple pruning", "Japanese maple saplings require autumn branch trimming."),
+    ]
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    seen_existing_ids: dict[str, list[str]] = {}
+    barrier = threading.Barrier(4, timeout=3.0)
+
+    class ConcurrentFakeLLM:
+        def model_id(self, role: str, purpose: str) -> str:
+            return f"fake-{role}"
+
+        def text(self, role: str, system: str, user: str, **kw: Any) -> Any:
+            raise AssertionError("unexpected text call")
+
+        def json(self, role: str, system: str, user: str, schema: type[Any], **kw: Any) -> Any:
+            nonlocal in_flight, max_in_flight
+            purpose = kw.get("purpose", "")
+            if purpose == "extract":
+                return ExtractionOut(
+                    candidates=[
+                        CandidateOut(
+                            kind="fact",
+                            title="Solar inverter efficiency",
+                            body="Photovoltaic inverters achieve ninety eight percent DC efficiency.",
+                            subject="general",
+                            evidence=[EvidenceOut(chunk="C1", quote="Photovoltaic inverters achieve ninety eight percent")],
+                            confidence=0.9,
+                        ),
+                        CandidateOut(
+                            kind="fact",
+                            title="Sourdough fermentation temperature",
+                            body="Artisan bread dough ferments best at twenty four celsius hydration.",
+                            subject="general",
+                            evidence=[EvidenceOut(chunk="C1", quote="Artisan bread dough ferments best")],
+                            confidence=0.9,
+                        ),
+                        CandidateOut(
+                            kind="fact",
+                            title="Submarine hydrophone array",
+                            body="Hydrophones detect underwater acoustic reflections across deep trenches.",
+                            subject="general",
+                            evidence=[EvidenceOut(chunk="C1", quote="Hydrophones detect underwater acoustic reflections")],
+                            confidence=0.9,
+                        ),
+                        CandidateOut(
+                            kind="fact",
+                            title="Bonsai autumn pruning",
+                            body="Japanese maple saplings thrive with careful autumn branch trimming.",
+                            subject="general",
+                            evidence=[EvidenceOut(chunk="C1", quote="Japanese maple saplings thrive")],
+                            confidence=0.9,
+                        ),
+                        # 5th candidate conflicts directly with #1 (same solar inverter topic) -> must run in wave 2!
+                        CandidateOut(
+                            kind="fact",
+                            title="Solar inverter efficiency followup",
+                            body="Photovoltaic inverters achieve ninety eight percent DC efficiency in winter.",
+                            subject="general",
+                            evidence=[EvidenceOut(chunk="C1", quote="Photovoltaic inverters achieve ninety eight percent")],
+                            confidence=0.9,
+                        ),
+                    ]
+                )
+            if purpose == "consolidate":
+                import json as _json
+
+                payload = _json.loads(user)
+                title = payload["candidate"]["title"]
+                seen_existing_ids[title] = [e["title"] for e in payload["existing"]]
+                if title != "Solar inverter efficiency followup":
+                    with lock:
+                        in_flight += 1
+                        max_in_flight = max(max_in_flight, in_flight)
+                    try:
+                        # Barrier proves all 4 independent same-subject calls truly overlap in flight!
+                        barrier.wait()
+                        time.sleep(0.02)
+                    finally:
+                        with lock:
+                            in_flight -= 1
+                return ConsolidationOutBase(op="ADD", rationale="distinct new detail", confidence=0.9)
+            raise AssertionError(f"unexpected purpose: {purpose}")
+
+    app = App(cfg, llm=ConcurrentFakeLLM())  # type: ignore[arg-type]
+    try:
+        for uid, title, body in seeds:
+            app.save_unit(
+                KnowledgeUnit(id=uid, kind=UnitKind.FACT, title=title, body=body, subject="general", acl=[EVERYONE])
+            )
+        run_wake(app)
+
+        rep = run_sleep(app, briefs=False, rehearsal=False)
+        assert rep.errors == []
+        assert rep.applied == 5
+        assert max_in_flight == 4
+        # Candidate 5 was deferred to wave 2 and therefore saw candidate 1's committed unit!
+        assert "Solar inverter efficiency" in seen_existing_ids["Solar inverter efficiency followup"]
+    finally:
+        app.close()
+
+

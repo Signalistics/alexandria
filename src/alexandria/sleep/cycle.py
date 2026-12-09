@@ -88,10 +88,7 @@ def run_sleep(
         cancel_ev = control.abort_event if control is not None else None
         handle_lock = threading.Lock()
 
-        def handle(cand: Candidate) -> tuple[int, int]:
-            if control is not None:
-                control.check_pause_or_abort()
-            change: Change = cons.decide(cand, cancel_event=cancel_ev)
+        def _commit_change(change: Change) -> tuple[int, int]:
             with handle_lock, app.lock():
                 reg_open = regression_open or (app.index.get_meta(REGRESSION_KEY) is not None)
                 change.needs_review = needs_review(app, change, reg_open)
@@ -122,6 +119,12 @@ def run_sleep(
                         touched_subjects.add(change.unit.subject)
                 cons.record(change)
                 return applied_d, pending_d
+
+        def handle(cand: Candidate) -> tuple[int, int]:
+            if control is not None:
+                control.check_pause_or_abort()
+            change: Change = cons.decide(cand, cancel_event=cancel_ev)
+            return _commit_change(change)
 
         try:
             if control is not None:
@@ -185,6 +188,73 @@ def run_sleep(
                     g_pending += p_d
                 return g_applied, g_pending, g_errors
 
+            def _decide_safe(
+                cand: Candidate,
+                rel: list[Any],
+            ) -> tuple[Change | None, LLMError | None]:
+                if control is not None:
+                    control.check_pause_or_abort()
+                try:
+                    return cons.decide(cand, cancel_event=cancel_ev, related=rel), None
+                except LLMCancelled:
+                    raise
+                except LLMError as e:
+                    return None, e
+
+            def _consolidate_parallel_waves(batch_cands: list[Candidate]) -> tuple[int, int, list[str]]:
+                g_applied = 0
+                g_pending = 0
+                g_errors: list[str] = []
+                vecs = app.embedder.embed([f"{c.title}\n{c.body}" for c in batch_cands])
+                pending = list(zip(batch_cands, vecs, strict=True))
+                with ThreadPoolExecutor(max_workers=min(workers, len(batch_cands))) as cpool:
+                    while pending:
+                        if control is not None:
+                            control.check_pause_or_abort()
+                        wave, pending = cons.pick_independent_wave(pending, workers)
+                        snaps = [cons.snapshot_versions(rel) for _c, _v, rel in wave]
+                        if len(wave) == 1:
+                            cand0, _qv0, rel0 = wave[0]
+                            results = [_decide_safe(cand0, rel0)]
+                        else:
+                            futs = [cpool.submit(_decide_safe, cand, rel) for cand, _qv, rel in wave]
+                            results = []
+                            try:
+                                for fut in futs:
+                                    results.append(fut.result())
+                            except BaseException:
+                                for fut in futs:
+                                    fut.cancel()
+                                raise
+
+                        wave_recorded: list[tuple[Any, Any]] = []
+                        for idx, ((cand, qv, rel), snap_ver, (change, err)) in enumerate(
+                            zip(wave, snaps, results, strict=True)
+                        ):
+                            if err is not None:
+                                if is_outage(err):
+                                    raise err
+                                g_errors.append(f"consolidate {cand.title[:40]}: {err}")
+                                continue
+                            if idx > 0 and cons.has_wave_conflict(cand, qv, rel, snap_ver, wave_recorded):
+                                try:
+                                    change = cons.decide(cand, cancel_event=cancel_ev)
+                                except LLMError as re_err:
+                                    if is_outage(re_err):
+                                        raise
+                                    g_errors.append(f"consolidate {cand.title[:40]}: {re_err}")
+                                    continue
+                            if change is None:
+                                continue
+                            a_d, p_d = _commit_change(change)
+                            g_applied += a_d
+                            g_pending += p_d
+                            if change.op in (Op.ADD, Op.MERGE, Op.UPDATE, Op.SUPERSEDE) and change.unit is not None:
+                                rec_vec = cons.vectors.get(change.unit.id)
+                                if rec_vec is not None:
+                                    wave_recorded.append((change.unit, rec_vec))
+                return g_applied, g_pending, g_errors
+
             def _finish_batch(batch_idx: int, batch: list[Any], cands: list[Candidate], dropped: int) -> None:
                 rep.ungrounded_dropped += dropped
                 rep.candidates += len(cands)
@@ -195,23 +265,13 @@ def run_sleep(
                         stage="consolidate",
                         message=f"Consolidating {len(cands)} candidates from batch {batch_idx}/{len(plan.batches)}",
                     )
-                by_subject: dict[str, list[Candidate]] = collections.defaultdict(list)
-                for cand in cands:
-                    by_subject[cand.subject].append(cand)
-                if workers > 1 and len(by_subject) > 1:
-                    # Run disjoint-subject consolidation groups concurrently while keeping each subject deterministic.
-                    with ThreadPoolExecutor(max_workers=min(workers, len(by_subject))) as cpool:
-                        futs = [cpool.submit(_handle_subject_group, grp) for grp in by_subject.values()]
-                        for fut in futs:
-                            g_a, g_p, g_errs = fut.result()
-                            batch_applied += g_a
-                            batch_pending += g_p
-                            rep.errors.extend(g_errs)
+                if workers > 1 and len(cands) > 1:
+                    g_a, g_p, g_errs = _consolidate_parallel_waves(cands)
                 else:
                     g_a, g_p, g_errs = _handle_subject_group(cands)
-                    batch_applied += g_a
-                    batch_pending += g_p
-                    rep.errors.extend(g_errs)
+                batch_applied += g_a
+                batch_pending += g_p
+                rep.errors.extend(g_errs)
                 with app.lock():
                     app.index.mark_chunks_consolidated([c.id for c in batch])
                 rep.batches += 1
