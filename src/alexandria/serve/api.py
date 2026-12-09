@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 from ..auto import Scheduler
 from ..config import save_config
 from ..errors import AlexandriaError, AuthError, ForbiddenError
-from ..ingest.drops import save_drop
+from ..ingest.drops import delete_drop, save_drop
 from ..ingest.library import read_document_text
 from ..ingest.wake import run_wake
 from ..jobs import JobMode
@@ -376,6 +376,7 @@ def create_app(app: App) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_api: FastAPI) -> AsyncIterator[None]:
         scheduler.start()
+        app.webhooks.start()
         try:
             if mcp_http_app is not None and hasattr(mcp_server, "session_manager"):
                 async with mcp_server.session_manager.run():
@@ -383,6 +384,7 @@ def create_app(app: App) -> FastAPI:
             else:
                 yield
         finally:
+            app.webhooks.stop()
             scheduler.stop()
 
     api = FastAPI(title=f"{app.cfg.name} — Alexandria Engine", version="0.1.1", lifespan=lifespan)
@@ -783,6 +785,44 @@ def create_app(app: App) -> FastAPI:
             reporter=caller.name,
         )
         return {**res.__dict__, "acl": requested_acl}
+
+    @api.delete("/api/drops")
+    def delete_drop_endpoint(
+        source_url: str = Query(min_length=1, max_length=2048),
+        caller: Caller = Depends(require_reviewer),
+    ) -> dict[str, Any]:
+        app.index.log_call(caller.name, "api:drop_delete")
+        clean_url = _validated_source_url(source_url)
+        if not clean_url:
+            raise HTTPException(status_code=400, detail="source_url is required")
+        return delete_drop(app, source_url=clean_url, acl=_resolve_drop_acl(None, caller))
+
+    @api.get("/api/webhooks")
+    def list_webhooks_endpoint(_caller: Caller = Depends(require_admin)) -> dict[str, Any]:
+        return {
+            "webhooks": app.webhooks.list_endpoints(),
+            "allow_local": app.cfg.webhooks.allow_local,
+        }
+
+    @api.post("/api/webhooks/{name}/test")
+    def test_webhook_endpoint(name: str, caller: Caller = Depends(require_admin)) -> JSONResponse:
+        try:
+            delivery = app.webhooks.send_test(name, sent_by=caller.name)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        return JSONResponse({"delivery": delivery}, status_code=202)
+
+    @api.get("/api/webhooks/{name}/deliveries")
+    def webhook_deliveries_endpoint(
+        name: str,
+        limit: int = Query(default=50, ge=1, le=100),
+        _caller: Caller = Depends(require_admin),
+    ) -> dict[str, Any]:
+        try:
+            deliveries = app.webhooks.list_deliveries(name, limit=limit)
+        except LookupError as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+        return {"deliveries": deliveries}
 
     @api.post("/api/drops/upload")
     def upload_drop_endpoint(body: UploadDropBody, caller: Caller = Depends(resolve_request_caller)) -> dict[str, Any]:

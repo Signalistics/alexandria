@@ -426,4 +426,5 @@ def run_sleep(
 
         with app.lock():
             app.index.finish_sleep_run(run_id, "ok" if not rep.errors else "ok_with_errors", rep.stats())
+        app.webhooks.enqueue("sleep.completed", {"run_id": run_id, **rep.stats()})
         return rep

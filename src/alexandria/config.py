@@ -297,6 +297,27 @@ class AutoConfig(BaseModel):
     min_minutes_between_sleeps: int = 60
 
 
+class WebhookEndpointConfig(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    url: str = Field(min_length=1, max_length=2048)
+    events: list[str] = Field(default_factory=lambda: ["*"])
+    secret_env: str | None = None
+    secret: str | None = None
+    enabled: bool = True
+
+    def resolved_secret(self) -> str | None:
+        if self.secret_env:
+            val = _env_secret(self.secret_env)
+            if val:
+                return val
+        return (self.secret or "").strip() or None
+
+
+class WebhooksConfig(BaseModel):
+    allow_local: bool = False
+    endpoints: list[WebhookEndpointConfig] = Field(default_factory=list)
+
+
 class Config(BaseModel):
     name: str = "Alexandria"
     data_dir: str = ".alexandria-data"
@@ -313,6 +334,7 @@ class Config(BaseModel):
     vector_store: VectorStoreConfig = Field(default_factory=VectorStoreConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
     serve: ServeConfig = Field(default_factory=ServeConfig)
+    webhooks: WebhooksConfig = Field(default_factory=WebhooksConfig)
 
     # Set at load time so relative paths resolve against the config file directory.
     config_dir: Path = Field(default_factory=Path.cwd, exclude=True)

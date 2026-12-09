@@ -26,6 +26,7 @@ from .store.vectors import (
     chunk_payload,
     unit_payload,
 )
+from .webhooks import WebhookDispatcher
 
 
 class App:
@@ -55,6 +56,7 @@ class App:
         self._sleep_lock_path = self.data_dir / "alexandria-sleep.lock"
         self._wake_lock_path = self.data_dir / "alexandria-wake.lock"
         self.jobs = JobManager(self)
+        self.webhooks = WebhookDispatcher(self)
         # Sweep any orphaned `running` sleep_runs from a prior crash/restart if no sleep process is live.
         try:
             with self.sleep_lock(blocking=False):
@@ -71,6 +73,7 @@ class App:
 
     def close(self) -> None:
         self.jobs.shutdown()
+        self.webhooks.close()
         for comp in (self.llm, self.embedder, self.reranker):
             close_fn = getattr(comp, "close", None)
             if callable(close_fn):

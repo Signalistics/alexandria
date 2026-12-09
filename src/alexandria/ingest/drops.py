@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -118,3 +118,35 @@ def save_drop(
         dirty_units_marked=len(dirty),
         secrets_redacted=redacted,
     )
+
+
+def delete_drop(
+    app: App,
+    *,
+    source_url: str,
+    acl: list[str] | None = None,
+) -> dict[str, Any]:
+    """Remove a previously dropped document by canonical source_url and dirty any citing Layer 2 units."""
+    clean_url = validate_http_url(source_url)
+    if not clean_url:
+        raise ValueError("source_url is required")
+    norm_acl = normalize(acl or [EVERYONE])
+    canon_url = normalize_uri(clean_url)
+    key = sha256(f"{canon_url}\0{','.join(norm_acl)}")[:16]
+    rel_uri = f"drops/{key}.md"
+    doc_id = "doc_" + sha256(f"drops\0{rel_uri}")[:16]
+    drop_file = app.data_dir / "drops" / f"{key}.md"
+
+    with app.lock():
+        existing = app.index.get_document(doc_id)
+        if existing is None:
+            return {"deleted": False, "doc_id": doc_id, "dirty_units_marked": 0}
+        chunk_ids = app.index.mark_document_deleted(doc_id)
+        if chunk_ids:
+            app.vectors.delete("chunk", chunk_ids)
+        dirty = app.index.mark_units_dirty_for_doc(doc_id, new_hash=None)
+        if dirty:
+            app.vectors.set_units_dirty(dirty, dirty=True)
+        if drop_file.exists():
+            drop_file.unlink()
+    return {"deleted": True, "doc_id": doc_id, "dirty_units_marked": len(dirty)}

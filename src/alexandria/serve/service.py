@@ -152,6 +152,17 @@ def create_flag(
         acl=sig_acl,
     )
     app.index.add_signal(sig)
+    app.webhooks.enqueue(
+        "signal.created",
+        {
+            "signal_id": sig.id,
+            "kind": sig.kind.value,
+            "unit_id": sig.unit_id,
+            "doc_id": sig.doc_id,
+            "reporter": sig.reporter,
+            "text": sig.text,
+        },
+    )
     return sig
 
 

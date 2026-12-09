@@ -207,6 +207,19 @@ def approve(
             + (f"\n\n{note}" if note else ""),
             paths,
         )
+        if change.unit is not None:
+            app.webhooks.enqueue(
+                "unit.approved",
+                {
+                    "change_id": change.id,
+                    "unit_id": change.unit.id,
+                    "kind": change.unit.kind.value,
+                    "subject": change.unit.subject,
+                    "title": change.unit.title,
+                    "version": change.unit.version,
+                    "approved_by": by,
+                },
+            )
         return change
 
 
@@ -332,6 +345,17 @@ def retire_unit(app: App, unit_id: str, by: str, *, note: str | None = None) -> 
         app.git_store.commit(
             f"Retire {u.id}: {u.title}\n\nRetired by {by}." + (f"\n\n{note}" if note else ""),
             [path],
+        )
+        app.webhooks.enqueue(
+            "unit.retired",
+            {
+                "unit_id": retired.id,
+                "kind": retired.kind.value,
+                "subject": retired.subject,
+                "title": retired.title,
+                "version": retired.version,
+                "retired_by": by,
+            },
         )
         return retired
 
