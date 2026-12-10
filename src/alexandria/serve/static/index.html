@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Alexandria</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect width='64' height='64' rx='14' fill='%230B0E15'/%3E%3Cpath d='M32 10L54 32L32 54L10 32L32 10Z' stroke='%233B82F6' stroke-width='4' stroke-linejoin='round'/%3E%3Cpath d='M32 20L44 32L32 44L20 32L32 20Z' fill='%23FACC15'/%3E%3Ccircle cx='32' cy='32' r='4' fill='%230B0E15'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/assets/styles.css" />
 </head>
 <body>
@@ -21,8 +22,15 @@
   </div>
 
   <header class="topbar">
+    <div class="tri-stripe" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="topbar-inner">
     <div class="topbar-left">
-      <span class="brand-mark" aria-hidden="true">◈</span>
+      <svg class="brand-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <rect width="64" height="64" rx="14" fill="#111622" stroke="#252f45" stroke-width="2.5"/>
+        <path d="M32 11L53 32L32 53L11 32L32 11Z" stroke="#3B82F6" stroke-width="4" stroke-linejoin="round"/>
+        <path d="M32 21L43 32L32 43L21 32L32 21Z" fill="#FACC15"/>
+        <circle cx="32" cy="32" r="4" fill="#111622"/>
+      </svg>
       <span id="app-title" class="brand-title">Alexandria</span>
       <nav class="nav-tabs" role="tablist" aria-label="Primary sections">
         <button class="nav-tab active" data-tab="search" role="tab" aria-selected="true">Ask &amp; Search</button>
@@ -40,6 +48,7 @@
       <button id="open-drop-btn" class="btn btn-subtle btn-sm">+ Drop Note / File</button>
       <span id="caller-pill" class="caller-pill muted"></span>
       <button id="logout-btn" class="btn btn-ghost btn-sm hidden">Sign out</button>
+    </div>
     </div>
   </header>
 
@@ -284,19 +293,26 @@
       <div id="settings-feedback" class="small muted" style="margin-bottom:10px;"></div>
 
       <form id="settings-form" class="settings-grid">
-        <datalist id="available-models-list"></datalist>
-
         <div class="card">
           <h3>Models &amp; Inference</h3>
-          <p id="settings-llm-base" class="muted mono small"></p>
+          <div class="model-endpoint-row">
+            <div>
+              <div id="settings-llm-base" class="muted mono small"></div>
+              <div id="settings-models-status" class="muted small"></div>
+            </div>
+            <button id="refresh-models-btn" type="button" class="btn btn-subtle btn-sm">Refresh models</button>
+          </div>
           <label class="field-label">Fast model (extract, briefs, probes)
-            <input id="set-model-fast" list="available-models-list" placeholder="e.g. qwen4-35b" required />
+            <select id="set-model-fast" required></select>
+            <input id="set-model-fast-custom" class="hidden" placeholder="Enter custom model ID" />
           </label>
           <label class="field-label">Strong model (consolidate / merge / supersede)
-            <input id="set-model-strong" list="available-models-list" placeholder="e.g. qwen4-35b" required />
+            <select id="set-model-strong" required></select>
+            <input id="set-model-strong-custom" class="hidden" placeholder="Enter custom model ID" />
           </label>
           <label class="field-label">Answer model (Ask AI)
-            <input id="set-model-answer" list="available-models-list" placeholder="e.g. qwen4-35b" required />
+            <select id="set-model-answer" required></select>
+            <input id="set-model-answer-custom" class="hidden" placeholder="Enter custom model ID" />
           </label>
           <div class="two-col">
             <label class="field-label">Temperature

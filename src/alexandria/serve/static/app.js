@@ -339,7 +339,7 @@
             </div>
             <button class="result-title open-item-btn" data-kind="${openKind}" data-id="${esc(openId)}">${esc(h.title)}</button>
             <div class="muted mono small">${esc(h.uri || h.id)}${h.section ? ` · § ${esc(h.section)}` : ""}</div>
-            ${h.dirty_reason ? `<div class="small" style="color:#ff9c9c;margin-top:4px;">Dirty: ${esc(h.dirty_reason)}</div>` : ""}
+            ${h.dirty_reason ? `<div class="small" style="color:#fca5a5;margin-top:4px;">Dirty: ${esc(h.dirty_reason)}</div>` : ""}
             <p class="snippet">${esc((h.text || "").slice(0, 420))}${(h.text || "").length > 420 ? "…" : ""}</p>
           </article>
         `;
@@ -831,7 +831,7 @@
         const a = pos.get(e.source);
         const b = pos.get(e.target);
         if (!a || !b) return "";
-        const stroke = e.type === "depends_on" ? "#e46c6c" : e.type === "cites" ? "#e0a458" : "#3a4558";
+        const stroke = e.type === "depends_on" ? "#ef4444" : e.type === "cites" ? "#facc15" : "#2c3750";
         return `<line x1="${a.x.toFixed(1)}" y1="${a.y.toFixed(1)}" x2="${b.x.toFixed(1)}" y2="${b.y.toFixed(1)}" stroke="${stroke}" stroke-opacity="0.55" stroke-width="1.2" />`;
       })
       .join("");
@@ -839,11 +839,11 @@
     const nodesSvg = nodes
       .map((n) => {
         const p = pos.get(n.id);
-        const fill = n.dirty ? "#e46c6c" : n.layer === "brief" ? "#6da4e8" : n.layer === "unit" ? "#e0a458" : "#58b8a8";
+        const fill = n.dirty ? "#ef4444" : n.layer === "brief" ? "#22c55e" : n.layer === "unit" ? "#facc15" : "#3b82f6";
         const r = n.layer === "brief" ? 8 : n.layer === "unit" ? 6.5 : 5;
         const kind = n.layer === "doc" ? "doc" : "unit";
         return `<g class="open-item-btn" data-kind="${kind}" data-id="${esc(n.id)}" style="cursor:pointer;">
-          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#111317" stroke-width="1.5">
+          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${fill}" stroke="#080a0f" stroke-width="1.5">
             <title>${esc(`[${n.layer}] ${n.label} (${n.subject})`)}</title>
           </circle>
         </g>`;
@@ -1062,6 +1062,87 @@
   /* ---- Tab 6: Settings (Admin) ---- */
 
   const VAULT_BUCKETS = ["reference", "records", "plans", "inbox", "other"];
+  const MODEL_ROLES = ["fast", "strong", "answer"];
+  const CUSTOM_MODEL_VALUE = "__custom__";
+
+  function syncModelCustomInput(role) {
+    const sel = $(`set-model-${role}`);
+    const custom = $(`set-model-${role}-custom`);
+    if (!sel || !custom) return;
+    const isCustom = sel.value === CUSTOM_MODEL_VALUE;
+    custom.classList.toggle("hidden", !isCustom);
+    custom.required = isCustom;
+  }
+
+  function populateModelSelect(role, avail, currentVal) {
+    const sel = $(`set-model-${role}`);
+    const custom = $(`set-model-${role}-custom`);
+    if (!sel) return;
+    const cur = (currentVal || "").trim();
+    const opts = [];
+    const seen = new Set();
+    for (const m of avail) {
+      if (!m || seen.has(m)) continue;
+      seen.add(m);
+      opts.push(`<option value="${esc(m)}">${esc(m)}</option>`);
+    }
+    if (cur && !seen.has(cur)) {
+      opts.unshift(`<option value="${esc(cur)}">${esc(cur)} (not currently loaded)</option>`);
+    }
+    opts.push(`<option value="${CUSTOM_MODEL_VALUE}">Custom model…</option>`);
+    sel.innerHTML = opts.join("");
+    if (cur) {
+      sel.value = cur;
+      if (custom) custom.value = "";
+    } else if (avail.length > 0) {
+      sel.value = avail[0];
+    } else {
+      sel.value = CUSTOM_MODEL_VALUE;
+    }
+    syncModelCustomInput(role);
+  }
+
+  function getModelRoleValue(role) {
+    const sel = $(`set-model-${role}`);
+    if (!sel) return "";
+    if (sel.value === CUSTOM_MODEL_VALUE) {
+      return ($(`set-model-${role}-custom`)?.value || "").trim();
+    }
+    return sel.value.trim();
+  }
+
+  function renderModelPickers(avail, models) {
+    const statusEl = $("settings-models-status");
+    if (statusEl) {
+      statusEl.textContent = avail.length
+        ? `${avail.length} live model${avail.length === 1 ? "" : "s"} discovered via /v1/models`
+        : "No models returned by /v1/models — use Custom model… to enter a model ID";
+    }
+    for (const role of MODEL_ROLES) {
+      populateModelSelect(role, avail, models[role]);
+    }
+  }
+
+  async function refreshAvailableModels() {
+    if (!isAdmin()) return;
+    const btn = $("refresh-models-btn");
+    const statusEl = $("settings-models-status");
+    const currentSelection = {};
+    for (const role of MODEL_ROLES) currentSelection[role] = getModelRoleValue(role);
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = "Querying /v1/models…";
+    try {
+      const s = await apiFetch("/api/settings");
+      const avail = s.llm.available_models || [];
+      renderModelPickers(avail, currentSelection);
+      showToast(avail.length ? `Found ${avail.length} live models` : "No models returned by endpoint");
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Refresh failed: ${err.message}`;
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
 
   async function loadSettings() {
     if (!isAdmin()) return;
@@ -1072,13 +1153,7 @@
       $("settings-config-path").textContent = s.config_path ? `Config file: ${s.config_path}` : "In-memory config";
       $("settings-llm-base").textContent = `Endpoint: ${s.llm.base_url}`;
 
-      const dl = $("available-models-list");
-      const avail = s.llm.available_models || [];
-      dl.innerHTML = avail.map((m) => `<option value="${esc(m)}"></option>`).join("");
-
-      $("set-model-fast").value = s.llm.models.fast || "";
-      $("set-model-strong").value = s.llm.models.strong || "";
-      $("set-model-answer").value = s.llm.models.answer || "";
+      renderModelPickers(s.llm.available_models || [], s.llm.models || {});
       $("set-llm-temp").value = s.llm.temperature ?? 0.1;
       $("set-llm-max-tokens").value = s.llm.max_tokens ?? 4096;
       $("set-llm-timeout").value = s.llm.timeout_s ?? 180;
@@ -1594,6 +1669,10 @@
     });
 
     $("reload-settings-btn").addEventListener("click", loadSettings);
+    $("refresh-models-btn")?.addEventListener("click", refreshAvailableModels);
+    for (const role of MODEL_ROLES) {
+      $(`set-model-${role}`)?.addEventListener("change", () => syncModelCustomInput(role));
+    }
 
     $("settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1620,9 +1699,9 @@
 
       const payload = {
         llm: {
-          fast: $("set-model-fast").value.trim(),
-          strong: $("set-model-strong").value.trim(),
-          answer: $("set-model-answer").value.trim(),
+          fast: getModelRoleValue("fast"),
+          strong: getModelRoleValue("strong"),
+          answer: getModelRoleValue("answer"),
           temperature: Number($("set-llm-temp").value),
           max_tokens: Number($("set-llm-max-tokens").value),
           timeout_s: Number($("set-llm-timeout").value),
