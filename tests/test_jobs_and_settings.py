@@ -234,3 +234,57 @@ def test_job_manager_pause_resume_and_abandon_via_api(tmp_path: Path) -> None:
         assert after_ab["last_status"] == "abandoned"
     finally:
         app.close()
+
+
+def test_wake_job_reports_chunk_progress_and_slices_large_embeddings(tmp_path: Path) -> None:
+    app, _reader_key, admin_key, _cfg_path = _make_app_with_keys(tmp_path)
+    try:
+        # Write a single large document producing > 64 chunks so embedding must slice cleanly.
+        vault = tmp_path / "vault"
+        big_sections = [
+            f"## Section {i}\n\n" + ("Detailed operational architecture notes. " * 25) + "\n"
+            for i in range(90)
+        ]
+        (vault / "ops" / "reference" / "big_doc.md").write_text(
+            "# Big Wake Progress Doc\n\n" + "\n".join(big_sections),
+            encoding="utf-8",
+        )
+
+        # Wrap embedder to record batch sizes and capture mid-flight job snapshots.
+        orig_embed = app.embedder.embed
+        seen_batch_sizes: list[int] = []
+        mid_snapshots: list[dict] = []
+        client = TestClient(create_app(app))
+        h_a = {"Authorization": f"Bearer {admin_key}"}
+
+        def _spy_embed(texts):
+            seen_batch_sizes.append(len(texts))
+            vecs = orig_embed(texts)
+            mid_snapshots.append(client.get("/api/jobs/current", headers=h_a).json())
+            return vecs
+
+        app.embedder.embed = _spy_embed  # type: ignore[method-assign]
+
+        start = client.post("/api/jobs/start", json={"mode": "wake"}, headers=h_a)
+        assert start.status_code == 200
+        for _ in range(120):
+            cur = client.get("/api/jobs/current", headers=h_a).json()
+            if cur["state"] == "idle":
+                break
+            time.sleep(0.05)
+
+        final = client.get("/api/jobs/current", headers=h_a).json()
+        assert final["state"] == "idle"
+        assert final["last_status"] == "ok"
+        assert final["chunks_total"] > 64
+        assert final["chunks_done"] == final["chunks_total"]
+        assert final["percent"] == 100.0
+        assert final["batches_total"] >= 1
+        assert final["batches_done"] == final["batches_total"]
+        assert len(seen_batch_sizes) >= 2
+        assert max(seen_batch_sizes) <= 64
+        # Mid-flight snapshots saw a real total and progressive chunk count
+        assert any(s["chunks_total"] > 64 and s["state"] == "running" for s in mid_snapshots)
+        assert any(0 < s["chunks_done"] < s["chunks_total"] for s in mid_snapshots)
+    finally:
+        app.close()

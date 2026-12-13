@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from ..jobs import JobControl
 
 _EMBED_BATCH_CHUNKS = 256
+_EMBED_SLICE_CHUNKS = 64
 
 
 @dataclass
@@ -110,16 +111,28 @@ def _commit_doc_batch(
     report: WakeReport,
     *,
     acquire_lock: bool = True,
+    control: JobControl | None = None,
 ) -> None:
-    """Embed non-trace chunks in one batched pass, upsert external vectors, and persist to SQLite."""
+    """Embed non-trace chunks in bounded slices, upsert external vectors, and persist to SQLite."""
     if not batch:
         return
     non_trace_texts: list[str] = []
+    trace_chunk_count = 0
     for doc, chunks in batch:
         if doc.connector != "traces":
             non_trace_texts.extend(c.text for c in chunks)
+        else:
+            trace_chunk_count += len(chunks)
 
-    embedded_all = app.embedder.embed(non_trace_texts) if non_trace_texts else []
+    embedded_all: list[np.ndarray] = []
+    if non_trace_texts:
+        for start in range(0, len(non_trace_texts), _EMBED_SLICE_CHUNKS):
+            if control is not None:
+                control.check_pause_or_abort()
+            sub = non_trace_texts[start : start + _EMBED_SLICE_CHUNKS]
+            embedded_all.extend(app.embedder.embed(sub))
+            if control is not None:
+                control.add_chunks_done(len(sub))
     offset = 0
     zero_vec = np.zeros(app.embedder.dimensions, dtype=np.float32)
 
@@ -159,6 +172,9 @@ def _commit_doc_batch(
         if removed_external:
             app.vectors.delete("chunk", removed_external)
 
+    if control is not None and trace_chunk_count > 0:
+        control.add_chunks_done(trace_chunk_count)
+
 
 def _ingest_document(app: App, clean_doc: RawDocument, report: WakeReport) -> None:
     """Ingest a single already-scrubbed document (callers already hold `app.lock()`)."""
@@ -177,6 +193,18 @@ def run_wake(
     wanted = set(sources) if sources else None
 
     with app.wake_lock():
+        planned_sources: list[
+            tuple[
+                Any,
+                list[tuple[RawDocument, list[Chunk], bool]],
+                set[str],
+                list[Any],
+            ]
+        ] = []
+        total_docs_planned = 0
+        total_chunks_planned = 0
+
+        # Phase 1: fast scan, diff, scrub, and chunk so we know exact doc/chunk totals upfront.
         for src in app.cfg.sources:
             if control is not None:
                 control.check_pause_or_abort()
@@ -207,9 +235,7 @@ def run_wake(
 
             existing_hashes = app.index.document_hashes(src.name)
             seen_ids: set[str] = set(active_skipped_ids)
-            pending_batch: list[tuple[RawDocument, list[Chunk]]] = []
-            pending_chunk_count = 0
-            updated_hashes: list[tuple[str, str]] = []
+            to_commit: list[tuple[RawDocument, list[Chunk], bool]] = []
 
             for doc in docs:
                 if control is not None:
@@ -232,36 +258,76 @@ def run_wake(
 
                 report.secrets_redacted += redacted
                 chunks = _build_chunks_for_doc(app, clean_doc, report)
-                pending_batch.append((clean_doc, chunks))
-                pending_chunk_count += len(chunks) if clean_doc.connector != "traces" else 0
-                if prev_hash is None:
-                    report.docs_added += 1
-                else:
-                    report.docs_updated += 1
-                    updated_hashes.append((clean_doc.id, cur_hash))
+                to_commit.append((clean_doc, chunks, prev_hash is not None))
+                total_chunks_planned += len(chunks)
 
-                if pending_chunk_count >= _EMBED_BATCH_CHUNKS or len(pending_batch) >= 64:
-                    _commit_doc_batch(app, pending_batch, report)
-                    if control is not None:
-                        control.report(
-                            stage="wake",
-                            message=f"Syncing {src.name}: +{report.docs_added} added, ~{report.docs_updated} updated",
-                        )
-                    pending_batch.clear()
-                    pending_chunk_count = 0
-
-            if pending_batch:
-                _commit_doc_batch(app, pending_batch, report)
-
+            total_docs_planned += len(to_commit)
             deleted_ids = set(existing_hashes) - seen_ids
-            if updated_hashes or deleted_ids or src.type == "vault":
-                with app.lock():
-                    for doc_id, new_hash in updated_hashes:
-                        dirty = app.index.mark_units_dirty_for_doc(doc_id, new_hash=new_hash)
-                        if dirty:
-                            app.vectors.set_units_dirty(dirty, dirty=True)
-                            report.dirty_units_marked += len(dirty)
+            planned_sources.append((src, to_commit, deleted_ids, links))
 
+        if control is not None and total_docs_planned > 0:
+            control.report(
+                stage="wake",
+                chunks_done=0,
+                chunks_total=total_chunks_planned,
+                batches_done=0,
+                batches_total=total_docs_planned,
+                message=f"Indexing {total_docs_planned} docs ({total_chunks_planned} chunks)…",
+            )
+
+        # Phase 2: embed in bounded slices and commit per batch, updating progress continuously.
+        docs_done_overall = 0
+        for src, to_commit, deleted_ids, links in planned_sources:
+            pending_batch: list[tuple[RawDocument, list[Chunk]]] = []
+            pending_meta: list[tuple[str, str, bool]] = []
+            pending_chunk_count = 0
+            updated_hashes: list[tuple[str, str]] = []
+            src_docs_done = 0
+            src_docs_total = len(to_commit)
+
+            try:
+                for idx, (clean_doc, chunks, is_update) in enumerate(to_commit):
+                    if control is not None:
+                        control.check_pause_or_abort()
+                    pending_batch.append((clean_doc, chunks))
+                    pending_meta.append((clean_doc.id, clean_doc.content_hash, is_update))
+                    pending_chunk_count += len(chunks) if clean_doc.connector != "traces" else 0
+                    is_last = idx == src_docs_total - 1
+                    if is_last or pending_chunk_count >= _EMBED_BATCH_CHUNKS or len(pending_batch) >= 64:
+                        _commit_doc_batch(app, pending_batch, report, control=control)
+                        for doc_id, cur_hash, was_update in pending_meta:
+                            if was_update:
+                                report.docs_updated += 1
+                                updated_hashes.append((doc_id, cur_hash))
+                            else:
+                                report.docs_added += 1
+                        batch_len = len(pending_batch)
+                        src_docs_done += batch_len
+                        docs_done_overall += batch_len
+                        if control is not None:
+                            control.report(
+                                stage="wake",
+                                batches_done=docs_done_overall,
+                                batches_total=total_docs_planned,
+                                message=(
+                                    f"Syncing {src.name}: {src_docs_done}/{src_docs_total} docs "
+                                    f"(+{report.docs_added} added, ~{report.docs_updated} updated)"
+                                ),
+                            )
+                        pending_batch.clear()
+                        pending_meta.clear()
+                        pending_chunk_count = 0
+            finally:
+                if updated_hashes:
+                    with app.lock():
+                        for doc_id, new_hash in updated_hashes:
+                            dirty = app.index.mark_units_dirty_for_doc(doc_id, new_hash=new_hash)
+                            if dirty:
+                                app.vectors.set_units_dirty(dirty, dirty=True)
+                                report.dirty_units_marked += len(dirty)
+
+            if deleted_ids or src.type == "vault":
+                with app.lock():
                     # Handle deleted source documents: remove chunks + mark citing Layer 2 units dirty.
                     for deleted_id in deleted_ids:
                         removed_chunks = app.index.mark_document_deleted(deleted_id)
