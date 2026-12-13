@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -112,6 +112,7 @@ def _commit_doc_batch(
     *,
     acquire_lock: bool = True,
     control: JobControl | None = None,
+    on_chunks_done: Callable[[int], None] | None = None,
 ) -> None:
     """Embed non-trace chunks in bounded slices, upsert external vectors, and persist to SQLite."""
     if not batch:
@@ -133,6 +134,8 @@ def _commit_doc_batch(
             embedded_all.extend(app.embedder.embed(sub))
             if control is not None:
                 control.add_chunks_done(len(sub))
+            if on_chunks_done is not None:
+                on_chunks_done(len(sub))
     offset = 0
     zero_vec = np.zeros(app.embedder.dimensions, dtype=np.float32)
 
@@ -172,8 +175,11 @@ def _commit_doc_batch(
         if removed_external:
             app.vectors.delete("chunk", removed_external)
 
-    if control is not None and trace_chunk_count > 0:
-        control.add_chunks_done(trace_chunk_count)
+    if trace_chunk_count > 0:
+        if control is not None:
+            control.add_chunks_done(trace_chunk_count)
+        if on_chunks_done is not None:
+            on_chunks_done(trace_chunk_count)
 
 
 def _ingest_document(app: App, clean_doc: RawDocument, report: WakeReport) -> None:
@@ -187,6 +193,7 @@ def run_wake(
     *,
     sources: Sequence[str] | None = None,
     control: JobControl | None = None,
+    progress: Callable[[str, int, int, str], None] | None = None,
 ) -> WakeReport:
     """Sync all (or selected) Layer 1 sources into the index, never mutating source files."""
     report = WakeReport()
@@ -217,18 +224,41 @@ def run_wake(
                 report.errors.append(f"source {src.name!r}: path does not exist: {root}")
                 continue
             if control is not None:
-                control.report(stage="wake", message=f"Scanning {src.name}…")
+                control.report(
+                    stage="scan",
+                    stage_done=0,
+                    stage_total=0,
+                    stage_unit="files",
+                    message=f"Scanning {src.name}…",
+                )
+            if progress is not None:
+                progress("scan", 0, 0, f"Scanning {src.name}…")
+
+            def _scan_cb(done: int, total: int, _rel: str, *, _src_name: str = src.name) -> None:
+                if control is not None:
+                    control.check_pause_or_abort()
+                    control.report(
+                        stage="scan",
+                        stage_done=done,
+                        stage_total=total,
+                        stage_unit="files",
+                        message=f"Scanning {_src_name}: {done}/{total} files…",
+                    )
+                if progress is not None:
+                    progress("scan", done, total, f"Scanning {_src_name}: {done}/{total} files")
 
             active_skipped_ids: set[str] = set()
             if src.type == "vault":
-                docs, links, issues = scan_vault(src, root)
+                docs, links, issues = scan_vault(src, root, on_progress=_scan_cb if (control or progress) else None)
                 with app.lock():
                     app.index.replace_lint_issues(src.name, issues)
                 report.lint_issues += len(issues)
             elif src.type == "library":
-                docs, links = scan_library(src, root), []
+                docs, links = scan_library(src, root, on_progress=_scan_cb if (control or progress) else None), []
             elif src.type == "traces":
-                docs, active_skipped_ids = scan_traces(src, root, app.cfg.traces)
+                docs, active_skipped_ids = scan_traces(
+                    src, root, app.cfg.traces, on_progress=_scan_cb if (control or progress) else None
+                )
                 links = []
             else:
                 continue
@@ -265,18 +295,38 @@ def run_wake(
             deleted_ids = set(existing_hashes) - seen_ids
             planned_sources.append((src, to_commit, deleted_ids, links))
 
-        if control is not None and total_docs_planned > 0:
-            control.report(
-                stage="wake",
-                chunks_done=0,
-                chunks_total=total_chunks_planned,
-                batches_done=0,
-                batches_total=total_docs_planned,
-                message=f"Indexing {total_docs_planned} docs ({total_chunks_planned} chunks)…",
-            )
+        if total_docs_planned > 0:
+            if control is not None:
+                control.report(
+                    stage="wake",
+                    stage_done=0,
+                    stage_total=0,
+                    stage_unit="",
+                    chunks_done=0,
+                    chunks_total=total_chunks_planned,
+                    batches_done=0,
+                    batches_total=total_docs_planned,
+                    message=f"Indexing {total_docs_planned} docs ({total_chunks_planned} chunks)…",
+                )
+            if progress is not None:
+                progress(
+                    "wake",
+                    0,
+                    total_chunks_planned,
+                    f"Indexing {total_docs_planned} docs ({total_chunks_planned} chunks)…",
+                )
 
         # Phase 2: embed in bounded slices and commit per batch, updating progress continuously.
         docs_done_overall = 0
+        chunks_done_overall = 0
+
+        def _on_wake_chunks(delta: int, *, _src_name: str = "") -> None:
+            nonlocal chunks_done_overall
+            chunks_done_overall += delta
+            if progress is not None:
+                label = f"Indexing {_src_name}" if _src_name else "Indexing chunks"
+                progress("wake", chunks_done_overall, total_chunks_planned, label)
+
         for src, to_commit, deleted_ids, links in planned_sources:
             pending_batch: list[tuple[RawDocument, list[Chunk]]] = []
             pending_meta: list[tuple[str, str, bool]] = []
@@ -294,7 +344,15 @@ def run_wake(
                     pending_chunk_count += len(chunks) if clean_doc.connector != "traces" else 0
                     is_last = idx == src_docs_total - 1
                     if is_last or pending_chunk_count >= _EMBED_BATCH_CHUNKS or len(pending_batch) >= 64:
-                        _commit_doc_batch(app, pending_batch, report, control=control)
+                        _commit_doc_batch(
+                            app,
+                            pending_batch,
+                            report,
+                            control=control,
+                            on_chunks_done=(lambda d, n=src.name: _on_wake_chunks(d, _src_name=n))
+                            if progress is not None
+                            else None,
+                        )
                         for doc_id, cur_hash, was_update in pending_meta:
                             if was_update:
                                 report.docs_updated += 1

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
 
 from .config import Config, load_config
 from .errors import StoreError
@@ -27,6 +29,11 @@ from .store.vectors import (
     unit_payload,
 )
 from .webhooks import WebhookDispatcher
+
+if TYPE_CHECKING:
+    from .jobs import JobControl
+
+_REINDEX_SLICE = 64
 
 
 class App:
@@ -154,67 +161,156 @@ class App:
         self.index.upsert_unit(unit, vec)
         return path
 
-    def reindex(self) -> dict[str, int]:
+    def reindex(
+        self,
+        *,
+        control: JobControl | None = None,
+        progress: Callable[[str, int, int, str], None] | None = None,
+    ) -> dict[str, int]:
         """Reset the vector collection and rebuild Layer 2 from git + re-embed all chunks and units."""
-        with self.lock():
-            self.vectors.reset()
-            # Sync canonical git-backed distilled units into SQLite, pruning ghost units removed from git.
-            git_units = list(self.git_store.iter_units())
-            git_ids = {u.id for u in git_units}
-            existing_by_id = {u.id: u for u in self.index.list_units()}
-            for existing_id in existing_by_id:
-                if existing_id not in git_ids:
-                    self.index.delete_unit(existing_id)
+        with self.wake_lock():
+            if control is not None:
+                control.check_pause_or_abort()
+                control.report(stage="reindex", message="Syncing git store and resetting vector index…")
+            if progress is not None:
+                progress("reindex", 0, 0, "Syncing git store and resetting vector index…")
 
-            doc_hashes = self.index.all_document_hashes() if any(u.id not in existing_by_id for u in git_units) else {}
-            for git_unit in git_units:
-                existing = existing_by_id.get(git_unit.id)
-                if existing is not None:
-                    git_unit.dirty = existing.dirty
-                    git_unit.dirty_reason = existing.dirty_reason
-                else:
-                    # Recompute dirty flag against Layer 1 documents when rebuilding into a fresh DB.
-                    doc_refs = [s for s in git_unit.sources if not s.doc_id.startswith(("signal:", "unit:"))]
-                    git_unit.dirty = any(
-                        (h := doc_hashes.get(s.doc_id)) is None or (bool(s.doc_hash) and h != s.doc_hash)
-                        for s in doc_refs
-                    )
-                    if git_unit.dirty:
-                        git_unit.dirty_reason = "source changed before reindex"
-                self.index.upsert_unit(git_unit, None)
+            with self.lock():
+                self.vectors.reset()
+                # Sync canonical git-backed distilled units into SQLite, pruning ghost units removed from git.
+                git_units = list(self.git_store.iter_units())
+                git_ids = {u.id for u in git_units}
+                existing_by_id = {u.id: u for u in self.index.list_units()}
+                for existing_id in existing_by_id:
+                    if existing_id not in git_ids:
+                        self.index.delete_unit(existing_id)
 
-            # Propagate dirty flags transitively across Layer 2 unit_dependencies and missing/retired premises.
-            bad_premises = [
-                u.id for u in self.index.list_units() if u.dirty or u.status.value in ("superseded", "archived")
-            ]
-            bad_premises.extend(self.index.missing_dependency_targets())
-            if bad_premises:
-                self.index.mark_units_dirty_cascade(bad_premises, include_seeds=False)
+                doc_hashes = (
+                    self.index.all_document_hashes() if any(u.id not in existing_by_id for u in git_units) else {}
+                )
+                for git_unit in git_units:
+                    existing = existing_by_id.get(git_unit.id)
+                    if existing is not None:
+                        git_unit.dirty = existing.dirty
+                        git_unit.dirty_reason = existing.dirty_reason
+                    else:
+                        # Recompute dirty flag against Layer 1 documents when rebuilding into a fresh DB.
+                        doc_refs = [s for s in git_unit.sources if not s.doc_id.startswith(("signal:", "unit:"))]
+                        git_unit.dirty = any(
+                            (h := doc_hashes.get(s.doc_id)) is None or (bool(s.doc_hash) and h != s.doc_hash)
+                            for s in doc_refs
+                        )
+                        if git_unit.dirty:
+                            git_unit.dirty_reason = "source changed before reindex"
+                    self.index.upsert_unit(git_unit, None)
 
-            chunks = self.index.all_chunks()
+                # Propagate dirty flags transitively across Layer 2 unit_dependencies and missing/retired premises.
+                bad_premises = [
+                    u.id for u in self.index.list_units() if u.dirty or u.status.value in ("superseded", "archived")
+                ]
+                bad_premises.extend(self.index.missing_dependency_targets())
+                if bad_premises:
+                    self.index.mark_units_dirty_cascade(bad_premises, include_seeds=False)
+
+                chunks = self.index.all_chunks()
+                units = self.index.list_units()
+
+            total_items = len(chunks) + len(units)
+            total_slices = (
+                ((len(chunks) + _REINDEX_SLICE - 1) // _REINDEX_SLICE if chunks else 0)
+                + ((len(units) + _REINDEX_SLICE - 1) // _REINDEX_SLICE if units else 0)
+            )
+            if control is not None:
+                control.report(
+                    stage="reindex",
+                    chunks_done=0,
+                    chunks_total=total_items,
+                    batches_done=0,
+                    batches_total=total_slices,
+                    message=f"Reindexing {len(chunks)} chunks and {len(units)} units…",
+                )
+            if progress is not None:
+                progress("reindex", 0, total_items, f"Reindexing {len(chunks)} chunks and {len(units)} units…")
+
+            zero_vec = np.zeros(self.embedder.dimensions, dtype=np.float32)
+            items_done = 0
+            slices_done = 0
+
             if chunks:
-                embed_batch = 256
-                for i in range(0, len(chunks), embed_batch):
-                    batch = chunks[i : i + embed_batch]
-                    vecs = self.embedder.embed([c.text for c in batch])
-                    self.index.update_chunk_embeddings([(ch.id, vec) for ch, vec in zip(batch, vecs, strict=True)])
-                    if self.cfg.vector_store.backend != "sqlite":
-                        points = [
-                            VectorPoint(id=ch.id, layer="chunk", vector=vec, payload=chunk_payload(ch))
-                            for ch, vec in zip(batch, vecs, strict=True)
-                        ]
-                        self.vectors.upsert(points)
+                chunks_done = 0
+                for i in range(0, len(chunks), _REINDEX_SLICE):
+                    if control is not None:
+                        control.check_pause_or_abort()
+                    batch = chunks[i : i + _REINDEX_SLICE]
+                    non_trace = [c for c in batch if c.connector != "traces"]
+                    non_trace_vecs = self.embedder.embed([c.text for c in non_trace]) if non_trace else []
+                    vec_iter = iter(non_trace_vecs)
+                    pairs: list[tuple[str, np.ndarray]] = []
+                    ext_points: list[VectorPoint] = []
+                    for ch in batch:
+                        if ch.connector == "traces":
+                            pairs.append((ch.id, zero_vec))
+                        else:
+                            vec = next(vec_iter)
+                            pairs.append((ch.id, vec))
+                            if self.cfg.vector_store.backend != "sqlite":
+                                ext_points.append(
+                                    VectorPoint(id=ch.id, layer="chunk", vector=vec, payload=chunk_payload(ch))
+                                )
+                    with self.lock():
+                        self.index.update_chunk_embeddings(pairs)
+                        if ext_points:
+                            self.vectors.upsert(ext_points)
+                    chunks_done += len(batch)
+                    items_done += len(batch)
+                    slices_done += 1
+                    msg = f"Reindexing chunks: {chunks_done}/{len(chunks)}"
+                    if control is not None:
+                        control.add_chunks_done(len(batch))
+                        control.report(
+                            stage="reindex",
+                            batches_done=slices_done,
+                            batches_total=total_slices,
+                            message=msg,
+                        )
+                    if progress is not None:
+                        progress("reindex", items_done, total_items, msg)
 
-            units = self.index.list_units()
             if units:
-                uvecs = self.embedder.embed([u.embed_text() for u in units])
-                self.index.update_unit_embeddings([(u.id, vec) for u, vec in zip(units, uvecs, strict=True)])
-                if self.cfg.vector_store.backend != "sqlite":
-                    upoints = [
-                        VectorPoint(id=u.id, layer="unit", vector=vec, payload=unit_payload(u))
-                        for u, vec in zip(units, uvecs, strict=True)
-                    ]
-                    self.vectors.upsert(upoints)
+                units_done = 0
+                for i in range(0, len(units), _REINDEX_SLICE):
+                    if control is not None:
+                        control.check_pause_or_abort()
+                    batch = units[i : i + _REINDEX_SLICE]
+                    uvecs = self.embedder.embed([u.embed_text() for u in batch])
+                    upairs = [(u.id, vec) for u, vec in zip(batch, uvecs, strict=True)]
+                    ext_upoints = (
+                        [
+                            VectorPoint(id=u.id, layer="unit", vector=vec, payload=unit_payload(u))
+                            for u, vec in zip(batch, uvecs, strict=True)
+                        ]
+                        if self.cfg.vector_store.backend != "sqlite"
+                        else []
+                    )
+                    with self.lock():
+                        self.index.update_unit_embeddings(upairs)
+                        if ext_upoints:
+                            self.vectors.upsert(ext_upoints)
+                    units_done += len(batch)
+                    items_done += len(batch)
+                    slices_done += 1
+                    msg = f"Reindexing units: {units_done}/{len(units)}"
+                    if control is not None:
+                        control.add_chunks_done(len(batch))
+                        control.report(
+                            stage="reindex",
+                            batches_done=slices_done,
+                            batches_total=total_slices,
+                            message=msg,
+                        )
+                    if progress is not None:
+                        progress("reindex", items_done, total_items, msg)
+
             return {"chunks": len(chunks), "units": len(units)}
 
     def doctor(self) -> dict[str, Any]:

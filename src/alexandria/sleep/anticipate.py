@@ -102,6 +102,7 @@ def _synthesize_brief(
     *,
     total_units: int,
     control: JobControl | None = None,
+    progress_prefix: str | None = None,
 ) -> BriefOut:
     """Synthesize a BriefOut within a strict prompt char budget, using 2-level map-reduce when oversized."""
     cancel_ev = control.abort_event if control is not None else None
@@ -127,6 +128,11 @@ def _synthesize_brief(
     for idx, batch in enumerate(selected_batches, 1):
         if control is not None:
             control.check_pause_or_abort()
+            if progress_prefix:
+                control.report(
+                    stage="briefs",
+                    message=f"{progress_prefix} (section {idx}/{len(selected_batches)})…",
+                )
         sub = app.llm.json(
             "fast",
             BRIEF_SYSTEM.format(name=app.cfg.name),
@@ -143,6 +149,8 @@ def _synthesize_brief(
     combined = "\n\n".join(digests)
     if len(combined) > _BRIEF_MAX_CHARS:
         combined = combined[: _BRIEF_MAX_CHARS - 1].rstrip() + "…"
+    if control is not None and progress_prefix:
+        control.report(stage="briefs", message=f"{progress_prefix} (rolling up overview)…")
     return app.llm.json(
         "fast",
         BRIEF_SYSTEM.format(name=app.cfg.name),
@@ -177,11 +185,19 @@ def refresh_briefs(
     archived = 0
     cfg = app.cfg.sleep
     brief_cap = cfg.max_briefs_per_run if max_briefs is None else max(1, int(max_briefs))
+
+    # Pre-plan buckets across subjects so we have an exact total for live progress reporting.
+    planned_subjects: list[
+        tuple[
+            str,
+            list[tuple[tuple[str, tuple[str, ...]], list[KnowledgeUnit]]],
+            dict[str, KnowledgeUnit],
+        ]
+    ] = []
+    planned_total = 0
     for subject in sorted(subjects):
         if control is not None:
             control.check_pause_or_abort()
-        if len(written) >= brief_cap:
-            break
         all_units = app.index.list_units(
             subject=subject,
             kinds=_NON_BRIEF,
@@ -213,13 +229,8 @@ def refresh_briefs(
 
         # Build per-topic briefs BEFORE subject overview (`topic == ""`) so overviews can roll them up.
         ordered_buckets = sorted(buckets.items(), key=lambda kv: (kv[0][0] == "", kv[0][0], kv[0][1]))
-        topic_briefs_by_acl: dict[tuple[str, ...], list[KnowledgeUnit]] = collections.defaultdict(list)
-
+        eligible_buckets: list[tuple[tuple[str, tuple[str, ...]], list[KnowledgeUnit]]] = []
         for (topic, acl_key), units in ordered_buckets:
-            if control is not None:
-                control.check_pause_or_abort()
-            if len(written) >= brief_cap:
-                break
             bid = brief_id(subject, topic, acl_key)
             existing = existing_briefs.get(bid)
             if len(units) < cfg.brief_min_units:
@@ -228,6 +239,35 @@ def refresh_briefs(
                         _archive_brief(app, existing)
                     archived += 1
                 continue
+            eligible_buckets.append(((topic, acl_key), units))
+        planned_total += len(eligible_buckets)
+        planned_subjects.append((subject, eligible_buckets, existing_briefs))
+
+    if control is not None and planned_total > 0:
+        control.report(
+            stage="briefs",
+            stage_done=0,
+            stage_total=planned_total,
+            stage_unit="briefs",
+            message=f"Refreshing briefs (0/{planned_total} across {len(planned_subjects)} subjects)…",
+        )
+
+    buckets_done = 0
+    for subject, eligible_buckets, existing_briefs in planned_subjects:
+        if control is not None:
+            control.check_pause_or_abort()
+        if len(written) >= brief_cap:
+            break
+        topic_briefs_by_acl: dict[tuple[str, ...], list[KnowledgeUnit]] = collections.defaultdict(list)
+
+        for (topic, acl_key), units in eligible_buckets:
+            if control is not None:
+                control.check_pause_or_abort()
+            if len(written) >= brief_cap:
+                break
+            bid = brief_id(subject, topic, acl_key)
+            existing = existing_briefs.get(bid)
+            label = f"{subject} / {topic}" if topic else subject
 
             prioritized = _prioritize_units(units)
             raw_entries = [_format_brief_entry(u) for u in prioritized]
@@ -282,16 +322,43 @@ def refresh_briefs(
             ):
                 if topic:
                     topic_briefs_by_acl[acl_key].append(existing)
+                buckets_done += 1
+                if control is not None:
+                    control.report(
+                        stage="briefs",
+                        stage_done=buckets_done,
+                        stage_total=planned_total,
+                        stage_unit="briefs",
+                        message=f"Briefs: {buckets_done}/{planned_total} ({len(written)} refreshed, {label} unchanged)",
+                    )
                 continue
 
-            label = f"{subject} / {topic}" if topic else subject
+            prefix = f"Brief {buckets_done + 1}/{planned_total}: {label}"
+            if control is not None:
+                control.report(stage="briefs", message=f"{prefix}…")
             try:
-                out = _synthesize_brief(app, label, entries, total_units=len(units), control=control)
+                out = _synthesize_brief(
+                    app,
+                    label,
+                    entries,
+                    total_units=len(units),
+                    control=control,
+                    progress_prefix=prefix,
+                )
             except LLMCancelled:
                 raise
             except LLMError as e:
                 if is_outage(e):
                     raise
+                buckets_done += 1
+                if control is not None:
+                    control.report(
+                        stage="briefs",
+                        stage_done=buckets_done,
+                        stage_total=planned_total,
+                        stage_unit="briefs",
+                        message=f"Briefs: {buckets_done}/{planned_total} ({len(written)} refreshed, skipped {label})",
+                    )
                 continue
 
             now = utcnow()
@@ -317,6 +384,23 @@ def refresh_briefs(
             if topic:
                 topic_briefs_by_acl[acl_key].append(unit)
             written.append(unit)
+            buckets_done += 1
+            if control is not None:
+                control.report(
+                    stage="briefs",
+                    stage_done=buckets_done,
+                    stage_total=planned_total,
+                    stage_unit="briefs",
+                    message=f"Briefs: {buckets_done}/{planned_total} ({len(written)} refreshed) — {label}",
+                )
+    if control is not None and planned_total > 0 and buckets_done < planned_total and len(written) >= brief_cap:
+        control.report(
+            stage="briefs",
+            stage_done=buckets_done,
+            stage_total=buckets_done,
+            stage_unit="briefs",
+            message=f"Briefs: reached cap ({len(written)} refreshed)",
+        )
     return written, archived
 
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -17,7 +19,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-JobMode = Literal["catchup", "sleep", "wake"]
+JobMode = Literal["catchup", "sleep", "wake", "reindex"]
 JobState = Literal["idle", "running", "paused", "abandoning"]
 
 
@@ -85,6 +87,9 @@ class JobControl:
         pending: int | None = None,
         wave: int | None = None,
         deferred_chunks: int | None = None,
+        stage_done: int | None = None,
+        stage_total: int | None = None,
+        stage_unit: str | None = None,
     ) -> None:
         self._manager._update_progress(
             stage=stage,
@@ -97,6 +102,9 @@ class JobControl:
             pending=pending,
             wave=wave,
             deferred_chunks=deferred_chunks,
+            stage_done=stage_done,
+            stage_total=stage_total,
+            stage_unit=stage_unit,
         )
 
     def add_chunks_done(self, delta: int, *, applied_delta: int = 0, pending_delta: int = 0) -> None:
@@ -114,6 +122,10 @@ class _JobRecord:
     chunks_total: int = 0
     batches_done: int = 0
     batches_total: int = 0
+    stage_done: int = 0
+    stage_total: int = 0
+    stage_unit: str = ""
+    stage_started_mono: float | None = None
     applied: int = 0
     pending: int = 0
     deferred_chunks: int = 0
@@ -174,10 +186,22 @@ class JobManager:
         pending: int | None = None,
         wave: int | None = None,
         deferred_chunks: int | None = None,
+        stage_done: int | None = None,
+        stage_total: int | None = None,
+        stage_unit: str | None = None,
     ) -> None:
         with self._lock:
+            stage_changed = stage is not None and stage != self._rec.stage
             if stage is not None:
                 self._rec.stage = stage
+            if stage_changed:
+                if stage_total is None:
+                    self._rec.stage_done = 0
+                    self._rec.stage_total = 0
+                    self._rec.stage_unit = ""
+                    self._rec.stage_started_mono = None
+                else:
+                    self._rec.stage_started_mono = time.monotonic() if stage_total > 0 else None
             if message is not None:
                 self._rec.message = message
             if chunks_done is not None:
@@ -188,6 +212,18 @@ class JobManager:
                 self._rec.batches_done = batches_done
             if batches_total is not None:
                 self._rec.batches_total = batches_total
+            if stage_done is not None:
+                self._rec.stage_done = stage_done
+            if stage_total is not None:
+                if stage_total > 0 and (
+                    self._rec.stage_total == 0 or stage_done == 0 or self._rec.stage_started_mono is None
+                ):
+                    self._rec.stage_started_mono = time.monotonic()
+                elif stage_total == 0:
+                    self._rec.stage_started_mono = None
+                self._rec.stage_total = stage_total
+            if stage_unit is not None:
+                self._rec.stage_unit = stage_unit
             if applied is not None:
                 self._rec.applied = applied
             if pending is not None:
@@ -207,8 +243,11 @@ class JobManager:
 
     def _build_snapshot_unlocked(self, remaining: int) -> dict[str, Any]:
         r = self._rec
+        use_stage = r.state in ("running", "paused", "abandoning") and r.stage_total > 0
         pct = 0.0
-        if r.chunks_total > 0:
+        if use_stage:
+            pct = min(100.0, round((r.stage_done / r.stage_total) * 100.0, 1))
+        elif r.chunks_total > 0:
             pct = min(100.0, round((r.chunks_done / r.chunks_total) * 100.0, 1))
         elif r.state == "idle" and r.last_status == "ok":
             pct = 100.0
@@ -216,8 +255,16 @@ class JobManager:
         chunks_per_min: float | None = None
         eta_seconds: int | None = None
         if r.started_mono is not None and r.state in ("running", "paused", "abandoning"):
-            elapsed_s = max(0.0, time.monotonic() - r.started_mono)
-            if r.chunks_done > 0 and elapsed_s >= 2.0:
+            now_mono = time.monotonic()
+            elapsed_s = max(0.0, now_mono - r.started_mono)
+            if use_stage and r.stage_started_mono is not None:
+                stage_elapsed = max(0.0, now_mono - r.stage_started_mono)
+                if r.stage_done > 0 and stage_elapsed >= 1.5:
+                    rate_per_s = r.stage_done / stage_elapsed
+                    rem_target = max(0, r.stage_total - r.stage_done)
+                    if rem_target > 0 and rate_per_s > 0:
+                        eta_seconds = int(round(rem_target / rate_per_s))
+            elif r.chunks_done > 0 and elapsed_s >= 2.0:
                 rate_per_s = r.chunks_done / elapsed_s
                 chunks_per_min = round(rate_per_s * 60.0, 1)
                 rem_target = max(0, r.chunks_total - r.chunks_done)
@@ -233,6 +280,9 @@ class JobManager:
             "chunks_total": r.chunks_total,
             "batches_done": r.batches_done,
             "batches_total": r.batches_total,
+            "stage_done": r.stage_done,
+            "stage_total": r.stage_total,
+            "stage_unit": r.stage_unit,
             "applied": r.applied,
             "pending": r.pending,
             "deferred_chunks": r.deferred_chunks,
@@ -339,6 +389,87 @@ class JobManager:
         if t is not None and t.is_alive():
             t.join(timeout=timeout)
 
+    def _finish_record_unlocked(
+        self,
+        *,
+        stage: str,
+        message: str,
+        last_status: str,
+        last_error: str | None = None,
+        last_summary: dict[str, Any] | None = None,
+        update_summary: bool = False,
+    ) -> None:
+        now = utcnow().isoformat()
+        self._rec.state = "idle"
+        self._rec.stage = stage
+        self._rec.stage_done = 0
+        self._rec.stage_total = 0
+        self._rec.stage_unit = ""
+        self._rec.stage_started_mono = None
+        self._rec.message = message
+        self._rec.finished_at = now
+        self._rec.updated_at = now
+        self._rec.last_status = last_status
+        self._rec.last_error = last_error
+        if update_summary:
+            self._rec.last_summary = last_summary
+        self._control = None
+
+    @contextmanager
+    def track_foreground(self, mode: JobMode, *, initial_total: int = 0) -> Iterator[JobControl | None]:
+        """Attach a synchronous REST/MCP call to JobManager if idle so the Web UI shows live progress."""
+        ctrl: JobControl | None = None
+        with self._lock:
+            if self._rec.state == "idle":
+                now = utcnow().isoformat()
+                ctrl = JobControl(self)
+                self._control = ctrl
+                if initial_total <= 0 and mode == "sleep":
+                    uncons = self.app.index.count_unconsolidated_chunks()
+                    cap = self.app.cfg.sleep.max_chunks_per_run
+                    initial_total = min(uncons, cap) if uncons else 0
+                self._rec = _JobRecord(
+                    state="running",
+                    kind=mode,
+                    stage="starting",
+                    message=f"Starting {mode}…",
+                    wave=1 if mode == "sleep" else 0,
+                    chunks_done=0,
+                    chunks_total=initial_total,
+                    started_mono=time.monotonic(),
+                    started_at=now,
+                    updated_at=now,
+                )
+        if ctrl is None:
+            yield None
+            return
+        try:
+            yield ctrl
+        except (JobAborted, LLMCancelled):
+            with self._lock:
+                self._finish_record_unlocked(
+                    stage="abandoned",
+                    message=f"Abandoned {mode} (completed batches saved)",
+                    last_status="abandoned",
+                )
+            raise
+        except Exception as exc:
+            with self._lock:
+                self._finish_record_unlocked(
+                    stage="error",
+                    message=f"Failed: {exc}",
+                    last_status="error",
+                    last_error=str(exc),
+                )
+            raise
+        else:
+            with self._lock:
+                self._finish_record_unlocked(
+                    stage="done",
+                    message=f"Completed {mode}",
+                    last_status="ok",
+                )
+
     def _run_worker(
         self,
         mode: JobMode,
@@ -357,6 +488,10 @@ class JobManager:
                 ctrl.report(stage="wake", message="Scanning sources and indexing changes…")
                 rep = run_wake(self.app, control=ctrl)
                 summary = {**rep.__dict__, "mode": "wake"}
+            elif mode == "reindex":
+                ctrl.report(stage="reindex", message="Preparing vector & git store reindex…")
+                counts = self.app.reindex(control=ctrl)
+                summary = {**counts, "mode": "reindex"}
             elif mode == "sleep":
                 rep = run_sleep(
                     self.app,
@@ -522,37 +657,27 @@ class JobManager:
                     "errors": total_errors[:20],
                 }
 
-            now = utcnow().isoformat()
             with self._lock:
-                self._rec.state = "idle"
-                self._rec.stage = "done"
-                self._rec.message = f"Completed {mode}"
-                self._rec.finished_at = now
-                self._rec.updated_at = now
-                self._rec.last_status = "ok"
-                self._rec.last_error = None
-                self._rec.last_summary = summary
-                self._control = None
+                self._finish_record_unlocked(
+                    stage="done",
+                    message=f"Completed {mode}",
+                    last_status="ok",
+                    last_summary=summary,
+                    update_summary=True,
+                )
         except (JobAborted, LLMCancelled):
-            now = utcnow().isoformat()
             with self._lock:
-                self._rec.state = "idle"
-                self._rec.stage = "abandoned"
-                self._rec.message = f"Abandoned {mode} (completed batches saved)"
-                self._rec.finished_at = now
-                self._rec.updated_at = now
-                self._rec.last_status = "abandoned"
-                self._rec.last_error = None
-                self._control = None
+                self._finish_record_unlocked(
+                    stage="abandoned",
+                    message=f"Abandoned {mode} (completed batches saved)",
+                    last_status="abandoned",
+                )
         except Exception as exc:
             log.warning("Background job %s failed: %s", mode, exc)
-            now = utcnow().isoformat()
             with self._lock:
-                self._rec.state = "idle"
-                self._rec.stage = "error"
-                self._rec.message = f"Failed: {exc}"
-                self._rec.finished_at = now
-                self._rec.updated_at = now
-                self._rec.last_status = "error"
-                self._rec.last_error = str(exc)
-                self._control = None
+                self._finish_record_unlocked(
+                    stage="error",
+                    message=f"Failed: {exc}",
+                    last_status="error",
+                    last_error=str(exc),
+                )

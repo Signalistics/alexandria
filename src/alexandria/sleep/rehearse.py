@@ -5,13 +5,15 @@ Adapted from Santhosraj/distill (MIT).
 
 from __future__ import annotations
 
+import collections
 import random
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..errors import LLMCancelled, LLMError
+from ..jobs import JobAborted
 from ..llm.router import is_outage
 from ..model import (
     ADMIN,
@@ -90,26 +92,74 @@ def ensure_probes(app: App, units: list[KnowledgeUnit], *, control: JobControl |
         except LLMError as e:
             return u, None, e
 
-    workers = max(1, int(app.cfg.sleep.concurrency))
-    if workers > 1 and len(todo) > 1:
-        with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
-            results = list(pool.map(_gen, todo))
-    else:
-        results = []
-        for u in todo:
-            if control is not None:
-                control.check_pause_or_abort()
-            results.append(_gen(u))
+    total = len(todo)
+    if control is not None:
+        control.report(
+            stage="probes",
+            stage_done=0,
+            stage_total=total,
+            stage_unit="probes",
+            message=f"Generating retention probes (0/{total})…",
+        )
 
     made = 0
-    for u, out, err in results:
+    done = 0
+
+    def _finish_probe(u: KnowledgeUnit, out: ProbeOut | None, err: LLMError | None) -> None:
+        nonlocal made, done
         if err is not None:
             if is_outage(err):
                 raise err
-            continue
-        if out is not None:
-            app.index.add_probe(Probe(unit_id=u.id, unit_version=u.version, question=out.question, answer=out.answer))
+        elif out is not None:
+            with app.lock():
+                app.index.add_probe(
+                    Probe(unit_id=u.id, unit_version=u.version, question=out.question, answer=out.answer)
+                )
             made += 1
+        done += 1
+        if control is not None:
+            control.report(
+                stage="probes",
+                stage_done=done,
+                stage_total=total,
+                stage_unit="probes",
+                message=f"Generating probes: {done}/{total} ({made} created)",
+            )
+
+    workers = max(1, int(app.cfg.sleep.concurrency))
+    if workers > 1 and total > 1:
+        in_flight: collections.deque[Future[tuple[KnowledgeUnit, ProbeOut | None, LLMError | None]]] = (
+            collections.deque()
+        )
+        next_submit = 0
+        pool = ThreadPoolExecutor(max_workers=min(workers, total))
+        try:
+            while next_submit < total or in_flight:
+                if control is not None:
+                    control.check_pause_or_abort()
+                while next_submit < total and len(in_flight) < workers:
+                    if control is not None and (control.is_paused or control.is_aborted):
+                        break
+                    in_flight.append(pool.submit(_gen, todo[next_submit]))
+                    next_submit += 1
+                if not in_flight:
+                    continue
+                fut = in_flight.popleft()
+                u, out, err = fut.result()
+                _finish_probe(u, out, err)
+        except BaseException:
+            for fut in in_flight:
+                fut.cancel()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+    else:
+        for u in todo:
+            if control is not None:
+                control.check_pause_or_abort()
+            u_res, out, err = _gen(u)
+            _finish_probe(u_res, out, err)
     return made
 
 
@@ -146,7 +196,16 @@ def rehearse(app: App, run_id: str, touched: set[str], *, control: JobControl | 
     ]
     rng = random.Random(run_id)  # noqa: S311 -- deterministic sampling, not security
     sample = rng.sample(candidates, min(app.cfg.sleep.probe_sample, len(candidates)))
-    for p in sample:
+    total_sample = len(sample)
+    if control is not None and total_sample > 0:
+        control.report(
+            stage="rehearse",
+            stage_done=0,
+            stage_total=total_sample,
+            stage_unit="probes",
+            message=f"Rehearsing retention probes (0/{total_sample})…",
+        )
+    for idx, p in enumerate(sample, 1):
         if control is not None:
             control.check_pause_or_abort()
         try:
@@ -158,6 +217,14 @@ def rehearse(app: App, run_id: str, touched: set[str], *, control: JobControl | 
             if is_outage(e):
                 raise
             rep.skipped += 1
+            if control is not None:
+                control.report(
+                    stage="rehearse",
+                    stage_done=idx,
+                    stage_total=total_sample,
+                    stage_unit="probes",
+                    message=f"Rehearsing retention: {idx}/{total_sample} ({rep.passed} passed, {rep.skipped} skipped)",
+                )
             continue
         prev = app.index.last_probe_result(p.id)
         app.index.add_probe_result(run_id, p.id, verdict.correct, verdict.reason)
@@ -167,6 +234,17 @@ def rehearse(app: App, run_id: str, touched: set[str], *, control: JobControl | 
             rep.previously_passing += 1
             if not verdict.correct:
                 rep.regressions.append(p.id)
+        if control is not None:
+            control.report(
+                stage="rehearse",
+                stage_done=idx,
+                stage_total=total_sample,
+                stage_unit="probes",
+                message=(
+                    f"Rehearsing retention: {idx}/{total_sample} "
+                    f"({rep.passed} passed, {len(rep.regressions)} regressions)"
+                ),
+            )
     if rep.previously_passing:
         rep.regression_rate = len(rep.regressions) / rep.previously_passing
         if rep.regression_rate > app.cfg.sleep.retention_drop_threshold:
@@ -208,7 +286,7 @@ def _propose_archive(
     pending_targets.add(u.id)
 
 
-def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
+def reconcile_dirty_and_prune(app: App, run_id: str, *, control: JobControl | None = None) -> PruneReport:
     """Reconcile dirty units whose sources/premises changed and propose ARCHIVE for orphaned units."""
     rep = PruneReport()
     pending_targets = {
@@ -253,6 +331,17 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
             doc_cache[doc_id] = app.index.get_document(doc_id, include_traces=True)
         return doc_cache[doc_id]
 
+    initial_dirty_total = len([u for u in app.index.dirty_units() if u.kind != UnitKind.BRIEF])
+    if control is not None and initial_dirty_total > 0:
+        control.report(
+            stage="reconcile",
+            stage_done=0,
+            stage_total=initial_dirty_total,
+            stage_unit="units",
+            message=f"Reconciling dirty units (0/{initial_dirty_total})…",
+        )
+    seen_dirty_ids: set[str] = set()
+
     for _pass in range(10):
         progress = 0
         dirty_list = [u for u in app.index.dirty_units() if u.kind != UnitKind.BRIEF]
@@ -261,6 +350,9 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
         dep_ids = {dep_id for u in dirty_list for dep_id in u.depends_on}
         dep_units = app.index.units_by_id(dep_ids) if dep_ids else {}
         for u in dirty_list:
+            if control is not None and control.is_aborted:
+                raise JobAborted("job abandoned by user")
+            seen_dirty_ids.add(u.id)
             # Check declared Layer 2 premise dependencies first.
             broken_premise: str | None = None
             for dep_id in u.depends_on:
@@ -281,6 +373,18 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
                 app.vectors.set_units_dirty([u.id], dirty=False)
                 rep.dirty_reconciled += 1
                 progress += 1
+                if control is not None and initial_dirty_total > 0:
+                    done_n = min(initial_dirty_total, len(seen_dirty_ids))
+                    control.report(
+                        stage="reconcile",
+                        stage_done=done_n,
+                        stage_total=initial_dirty_total,
+                        stage_unit="units",
+                        message=(
+                            f"Reconciling dirty units: {done_n}/{initial_dirty_total} "
+                            f"({rep.dirty_reconciled} cleaned)"
+                        ),
+                    )
                 continue
 
             live_pairs = [(s, d) for s in doc_refs if (d := _get_doc(s.doc_id)) is not None]
@@ -304,6 +408,17 @@ def reconcile_dirty_and_prune(app: App, run_id: str) -> PruneReport:
                     0.8,
                     rep,
                     pending_targets,
+                )
+            if control is not None and initial_dirty_total > 0 and (
+                len(seen_dirty_ids) % 10 == 0 or len(seen_dirty_ids) >= initial_dirty_total
+            ):
+                done_n = min(initial_dirty_total, len(seen_dirty_ids))
+                control.report(
+                    stage="reconcile",
+                    stage_done=done_n,
+                    stage_total=initial_dirty_total,
+                    stage_unit="units",
+                    message=f"Reconciling dirty units: {done_n}/{initial_dirty_total} ({rep.dirty_reconciled} cleaned)",
                 )
         if progress == 0:
             break

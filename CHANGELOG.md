@@ -2,6 +2,36 @@
 
 All notable changes to Alexandria Engine are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Controllable `reindex` Background Job & Sliced Unit Embeddings (`alexandria.app`, `alexandria.jobs`, Web UI):**
+  added `reindex` as a first-class pauseable/abandonable job mode (`POST /api/jobs/start` with `mode="reindex"` and Web
+  UI selector), slicing both chunk and unit embeddings into 64-item batches, skipping trace-chunk embeddings, releasing
+  `app.lock()` between embedding slices, and reporting live progress/ETA.
+- **Granular Sleep & Catch-Up Stage Progress (`alexandria.sleep`, `alexandria.jobs`):** added stage-level progress
+  meters (`stage_done`, `stage_total`, `stage_unit`, stage ETA) across open-signal consolidation, dirty-unit
+  reconciliation, topic brief synthesis (including 2-level map-reduce sections), concurrent sliding-window probe
+  generation (now pauseable/abandonable with incremental saves), and retention rehearsal.
+- **Wake Phase 1 Scan Progress & CLI Progress Bars (`alexandria.ingest`, `alexandria.cli`):** added file-level scan
+  progress reporting across vault/library/traces connectors and Rich stderr progress meters for `alexandria ingest`,
+  `alexandria reindex`, `alexandria import-claude-mem` (now batched), and `alexandria prune`.
+- **Foreground Job Tracking for REST & MCP (`JobManager.track_foreground`):** synchronous `POST /api/ingest`,
+  `POST /api/sleep`, and MCP `run_ingest` / `run_sleep` now attach to `JobManager` when idle so live progress appears in
+  `/api/jobs/current` and the Web UI.
+- **Outbound Standard Webhooks & Drop Deletion (`alexandria.webhooks`, `/api/webhooks/*`, `DELETE /api/drops`).**
+
+### Changed
+- **Consolidation Speed & Prefix Caching (`alexandria.sleep`):** kept consolidation JSON schema static for server
+  grammar/prefix caches and added parallel conflict-free same-subject consolidation waves.
+- **Web UI Theme:** applied unified dark primary theme across the bundled Web UI.
+
+### Fixed
+- **Live Wake Progress & Sliced Embedding Batches (`alexandria.ingest.wake`):** `run_wake` now pre-scans doc/chunk
+  totals upfront, embeds non-trace chunks in bounded 64-chunk slices with pause/abort checks, and streams live chunk/doc
+  progress and ETA to the Web UI.
+- Synced `alexandria.__version__` and FastAPI OpenAPI version metadata with `pyproject.toml`.
+
 ## [0.1.2] - 2026-12-08
 
 ### Added

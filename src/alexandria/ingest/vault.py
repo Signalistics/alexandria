@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +126,7 @@ def scan_vault(
     root: Path,
     *,
     today: datetime.date | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[RawDocument], list[DocLink], list[LintIssue]]:
     """Read a Markdown vault without mutating any file. Returns `(docs, links, lint_issues)`."""
     if not root.exists():
@@ -163,7 +165,10 @@ def scan_vault(
     uri_to_doc_id: dict[str, str] = {}
     raw_texts: dict[str, tuple[str, str]] = {}  # rel -> (doc_id, body)
 
-    for path, rel in md_files:
+    total_md = len(md_files)
+    for idx, (path, rel) in enumerate(md_files, 1):
+        if on_progress is not None and (idx == 1 or idx == total_md or idx % 25 == 0):
+            on_progress(idx, total_md, rel)
         try:
             raw = path.read_text(encoding="utf-8", errors="replace")
         except OSError:

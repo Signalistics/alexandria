@@ -333,6 +333,7 @@ def scan_traces(
     traces_cfg: TracesConfig,
     *,
     now: datetime.datetime | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> tuple[list[RawDocument], set[str]]:
     """Scan a directory of agent transcripts, skipping active sessions newer than `idle_minutes`.
 
@@ -348,6 +349,7 @@ def scan_traces(
     source_acl = normalize(src.acl)
     docs: list[RawDocument] = []
     active_ids: set[str] = set()
+    idle_files: list[tuple[Path, str, str, str, datetime.datetime]] = []
 
     root_resolved = root.resolve()
     for dirpath, dirs, names in os.walk(root):
@@ -372,37 +374,43 @@ def scan_traces(
             if mtime > cutoff:
                 active_ids.add(doc_id)
                 continue  # Still active: wait for idle finalization without deleting prior ingest.
-            try:
-                raw = resolved.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            turns, started = parse_transcript(raw, fmt=fmt)
-            if not any(t.startswith(f"{USER}:") for t in turns):
-                continue
-            text = "\n".join(turns)
-            if len(text) > traces_cfg.max_chars:
-                text = text[: traces_cfg.max_chars] + "\n[transcript truncated]"
-            first_user = next(t for t in turns if t.startswith(f"{USER}:"))[len(USER) + 2 :]
-            subj = _resolve_trace_subject(rel, traces_cfg.subject_map, src.subject)
-            docs.append(
-                RawDocument(
-                    source=src.name,
-                    connector="traces",
-                    uri=uri,
-                    title=f"{agent_name} session: {_short(first_user, 70)}",
-                    text=text,
-                    subject=subj,
-                    bucket="traces",
-                    author=agent_name,
-                    effective_date=started or mtime,
-                    created_at=started or mtime,
-                    updated_at=mtime,
-                    acl=list(source_acl),
-                    trust=TrustLevel.TRACE,
-                    distill_mode=DistillMode.REVIEW,
-                    metadata={"trace_path": rel, "agent": agent_name, "session": session_id},
-                )
+            idle_files.append((resolved, rel, session_id, uri, mtime))
+
+    total_traces = len(idle_files)
+    for idx, (resolved, rel, session_id, uri, mtime) in enumerate(idle_files, 1):
+        if on_progress is not None and (idx == 1 or idx == total_traces or idx % 20 == 0):
+            on_progress(idx, total_traces, rel)
+        try:
+            raw = resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        turns, started = parse_transcript(raw, fmt=fmt)
+        if not any(t.startswith(f"{USER}:") for t in turns):
+            continue
+        text = "\n".join(turns)
+        if len(text) > traces_cfg.max_chars:
+            text = text[: traces_cfg.max_chars] + "\n[transcript truncated]"
+        first_user = next(t for t in turns if t.startswith(f"{USER}:"))[len(USER) + 2 :]
+        subj = _resolve_trace_subject(rel, traces_cfg.subject_map, src.subject)
+        docs.append(
+            RawDocument(
+                source=src.name,
+                connector="traces",
+                uri=uri,
+                title=f"{agent_name} session: {_short(first_user, 70)}",
+                text=text,
+                subject=subj,
+                bucket="traces",
+                author=agent_name,
+                effective_date=started or mtime,
+                created_at=started or mtime,
+                updated_at=mtime,
+                acl=list(source_acl),
+                trust=TrustLevel.TRACE,
+                distill_mode=DistillMode.REVIEW,
+                metadata={"trace_path": rel, "agent": agent_name, "session": session_id},
             )
+        )
     return docs, active_ids
 
 

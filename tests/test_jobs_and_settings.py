@@ -288,3 +288,212 @@ def test_wake_job_reports_chunk_progress_and_slices_large_embeddings(tmp_path: P
         assert any(0 < s["chunks_done"] < s["chunks_total"] for s in mid_snapshots)
     finally:
         app.close()
+
+
+def test_reindex_job_mode_slices_chunks_and_units_with_progress(tmp_path: Path) -> None:
+    from alexandria.model import KnowledgeUnit, SourceRef, UnitKind, UnitStatus
+
+    app, _reader_key, admin_key, _cfg_path = _make_app_with_keys(tmp_path)
+    try:
+        vault = tmp_path / "vault"
+        big_sections = [
+            f"## Section {i}\n\n" + ("Reindex architecture details and operational notes. " * 25) + "\n"
+            for i in range(85)
+        ]
+        (vault / "ops" / "reference" / "big_reindex.md").write_text(
+            "# Big Reindex Doc\n\n" + "\n".join(big_sections),
+            encoding="utf-8",
+        )
+        run_wake(app)
+
+        # Also seed > 64 distilled units in git store so unit re-embedding must slice cleanly.
+        doc = app.index.list_documents()[0]
+        for i in range(72):
+            u = KnowledgeUnit(
+                id=f"ku_reidx_{i:03d}",
+                kind=UnitKind.FACT,
+                title=f"Reindex Fact {i}",
+                body=f"Operational fact number {i} stored in git for reindex slicing verification.",
+                subject="ops",
+                sources=[SourceRef(doc_id=doc.id, doc_hash=doc.content_hash, uri=doc.uri)],
+                status=UnitStatus.ACTIVE,
+            )
+            app.git_store.write(u)
+            app.index.upsert_unit(u, None)
+
+        orig_embed = app.embedder.embed
+        seen_batch_sizes: list[int] = []
+        mid_snapshots: list[dict[str, Any]] = []
+        client = TestClient(create_app(app))
+        h_a = {"Authorization": f"Bearer {admin_key}"}
+
+        def _spy_embed(texts: Any) -> Any:
+            seen_batch_sizes.append(len(texts))
+            vecs = orig_embed(texts)
+            mid_snapshots.append(app.jobs.snapshot())
+            return vecs
+
+        app.embedder.embed = _spy_embed  # type: ignore[method-assign]
+
+        start = client.post("/api/jobs/start", json={"mode": "reindex"}, headers=h_a)
+        assert start.status_code == 200
+        for _ in range(160):
+            cur = client.get("/api/jobs/current", headers=h_a).json()
+            if cur["state"] == "idle":
+                break
+            time.sleep(0.05)
+
+        final = client.get("/api/jobs/current", headers=h_a).json()
+        assert final["state"] == "idle"
+        assert final["last_status"] == "ok"
+        assert final["kind"] == "reindex"
+        assert final["chunks_total"] > 130
+        assert final["chunks_done"] == final["chunks_total"]
+        assert final["percent"] == 100.0
+        assert final["last_summary"]["mode"] == "reindex"
+        assert final["last_summary"]["units"] == 72
+        assert len(seen_batch_sizes) >= 4
+        assert max(seen_batch_sizes) <= 64
+        assert any(s["state"] == "running" and s["kind"] == "reindex" and s["chunks_total"] > 130 for s in mid_snapshots)
+        assert any(0 < s["chunks_done"] < s["chunks_total"] for s in mid_snapshots)
+    finally:
+        app.close()
+
+
+def test_sleep_post_extract_stages_report_live_progress(tmp_path: Path) -> None:
+    from alexandria.model import KnowledgeUnit, Probe, SourceRef, UnitKind, UnitStatus
+
+    snaps_by_purpose: dict[str, list[dict[str, Any]]] = {"brief": [], "probe": [], "judge": []}
+    app_ref: list[App] = []
+
+    class _StageSpyLLM(_SlowStubLLM):
+        def json(self, role: str, system: str, user: str, schema: Any, *, purpose: str, **kwargs: Any) -> Any:
+            if app_ref and purpose in snaps_by_purpose:
+                snaps_by_purpose[purpose].append(app_ref[0].jobs.snapshot())
+            if purpose == "brief":
+                return schema.model_validate({"title": "Ops Brief", "summary": "Summary of ops.", "faq": []})
+            if purpose == "judge":
+                return schema.model_validate({"correct": True, "reason": "matches"})
+            return super().json(role, system, user, schema, purpose=purpose, **kwargs)
+
+    llm = _StageSpyLLM(delay_s=0.01)
+    app, _reader_key, admin_key, _cfg_path = _make_app_with_keys(tmp_path, llm=llm)
+    app_ref.append(app)
+    try:
+        app.cfg.sleep.concurrency = 2
+        app.cfg.sleep.probe_sample = 2
+        app.cfg.sleep.brief_min_units = 2
+
+        doc = app.index.list_documents()[0]
+        # Seed 3 active units so briefs + probe generation + rehearsal all run.
+        seeded_ids: set[str] = set()
+        for i in range(3):
+            u = KnowledgeUnit(
+                id=f"ku_stage_{i}",
+                kind=UnitKind.FACT,
+                title=f"Stage Fact {i}",
+                body=f"Detailed fact {i} for stage progress verification.",
+                subject="ops",
+                topics=["runbooks"],
+                sources=[SourceRef(doc_id=doc.id, doc_hash=doc.content_hash, uri=doc.uri)],
+                status=UnitStatus.ACTIVE,
+            )
+            app.save_unit(u)
+            seeded_ids.add(u.id)
+
+        # Add an untouched unit with an existing probe so `rehearse()` has something to sample.
+        u_old = KnowledgeUnit(
+            id="ku_rehearse_old",
+            kind=UnitKind.FACT,
+            title="Existing probed fact",
+            body="WireGuard runs on UDP 51820.",
+            subject="net",
+            sources=[SourceRef(doc_id=doc.id, doc_hash=doc.content_hash, uri=doc.uri)],
+            status=UnitStatus.ACTIVE,
+        )
+        app.save_unit(u_old)
+        app.index.add_probe(
+            Probe(unit_id=u_old.id, unit_version=u_old.version, question="What port?", answer="UDP 51820")
+        )
+
+        # Mark chunks already consolidated so catchup jumps straight to final pass (briefs + probes + rehearsal).
+        all_ch = [c.id for c in app.index.all_chunks()]
+        app.index.mark_chunks_consolidated(all_ch)
+
+        client = TestClient(create_app(app))
+        h_a = {"Authorization": f"Bearer {admin_key}"}
+        start = client.post(
+            "/api/jobs/start",
+            json={"mode": "catchup", "briefs_at_end": True, "rehearsal_at_end": True},
+            headers=h_a,
+        )
+        assert start.status_code == 200
+        for _ in range(120):
+            cur = client.get("/api/jobs/current", headers=h_a).json()
+            if cur["state"] == "idle":
+                break
+            time.sleep(0.05)
+
+        final = client.get("/api/jobs/current", headers=h_a).json()
+        assert final["state"] == "idle"
+        assert final["last_status"] == "ok"
+        assert final["stage_total"] == 0
+        assert final["percent"] == 100.0
+
+        assert snaps_by_purpose["brief"]
+        assert any(
+            s["stage"] == "briefs" and s["stage_total"] >= 2 and s["stage_unit"] == "briefs"
+            for s in snaps_by_purpose["brief"]
+        )
+        assert snaps_by_purpose["probe"]
+        assert any(
+            s["stage"] == "probes" and s["stage_total"] >= 2 and s["stage_unit"] == "probes"
+            for s in snaps_by_purpose["probe"]
+        )
+        assert snaps_by_purpose["judge"]
+        assert any(
+            s["stage"] == "rehearse" and s["stage_total"] >= 1 and s["stage_unit"] == "probes"
+            for s in snaps_by_purpose["judge"]
+        )
+    finally:
+        app.close()
+
+
+def test_foreground_rest_ingest_tracks_progress_and_scan_events(tmp_path: Path) -> None:
+    app, _reader_key, admin_key, _cfg_path = _make_app_with_keys(tmp_path)
+    try:
+        vault = tmp_path / "vault"
+        (vault / "ops" / "reference" / "fresh_note.md").write_text(
+            "# Fresh Note\n\nNew content to trigger live wake progress via synchronous POST /api/ingest.\n",
+            encoding="utf-8",
+        )
+
+        orig_embed = app.embedder.embed
+        seen_during_rest: list[dict[str, Any]] = []
+
+        def _spy_embed(texts: Any) -> Any:
+            seen_during_rest.append(app.jobs.snapshot())
+            return orig_embed(texts)
+
+        app.embedder.embed = _spy_embed  # type: ignore[method-assign]
+        client = TestClient(create_app(app))
+        h_a = {"Authorization": f"Bearer {admin_key}"}
+
+        resp = client.post("/api/ingest", headers=h_a)
+        assert resp.status_code == 200
+        assert resp.json()["docs_added"] == 1
+        assert any(s["state"] == "running" and s["kind"] == "wake" for s in seen_during_rest)
+
+        after = client.get("/api/jobs/current", headers=h_a).json()
+        assert after["state"] == "idle"
+        assert after["last_status"] == "ok"
+
+        # Direct run_wake with CLI progress callback emits scan + wake stages.
+        stages: list[str] = []
+        (vault / "ops" / "reference" / "cli_prog.md").write_text("# CLI Prog\n\nHello progress.\n", encoding="utf-8")
+        app.embedder.embed = orig_embed  # type: ignore[method-assign]
+        run_wake(app, progress=lambda st, _d, _t, _m: stages.append(st))
+        assert "scan" in stages
+        assert "wake" in stages
+    finally:
+        app.close()

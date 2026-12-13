@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
 import typer
 import uvicorn
 from rich.console import Console
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
 from .app import open_app
@@ -16,7 +19,7 @@ from .config import default_config_yaml
 from .export import export_dream, export_okf, export_skills
 from .ingest.drops import save_drop
 from .ingest.traces import import_claude_mem_db
-from .ingest.wake import WakeReport, _ingest_document, _scrub_document, run_wake
+from .ingest.wake import WakeReport, _build_chunks_for_doc, _commit_doc_batch, _scrub_document, run_wake
 from .model import EVERYONE, ChangeStatus, Role, new_id
 from .security.auth import generate_key, hash_key, normalize_caller_groups
 from .serve.answer import ask as run_ask
@@ -46,6 +49,32 @@ cli.add_typer(review_cli, name="review")
 cli.add_typer(export_cli, name="export")
 
 console = Console()
+err_console = Console(stderr=True)
+
+
+@contextmanager
+def _cli_progress(initial_description: str) -> Iterator[Callable[[str, int, int, str], None]]:
+    """Render a compact Rich progress meter on stderr so stdout output stays pipe/JSON-clean."""
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=err_console,
+        transient=True,
+    ) as prog:
+        task_id = prog.add_task(initial_description, total=None)
+
+        def _cb(_stage: str, done: int, total: int, message: str) -> None:
+            prog.update(
+                task_id,
+                description=message,
+                total=total if total > 0 else None,
+                completed=done if total > 0 else 0,
+            )
+
+        yield _cb
 
 
 @cli.command("init")
@@ -83,7 +112,8 @@ def cmd_ingest(
     """Run an incremental wake sync across configured vaults and libraries."""
     app = open_app(config)
     try:
-        rep = run_wake(app, sources=source or None)
+        with _cli_progress("Scanning sources…") as on_progress:
+            rep = run_wake(app, sources=source or None, progress=on_progress)
         console.print(
             f"Synced {rep.sources_synced} source(s): "
             f"+{rep.docs_added} added, ~{rep.docs_updated} updated, "
@@ -215,7 +245,8 @@ def cmd_reindex(config: Path | None = typer.Option(None, "--config", "-c")) -> N
     """Rebuild all vectors in the configured VectorStore from stored chunks and units."""
     app = open_app(config)
     try:
-        counts = app.reindex()
+        with _cli_progress("Preparing reindex…") as on_progress:
+            counts = app.reindex(progress=on_progress)
         console.print(f"Reindexed {counts['chunks']} chunks and {counts['units']} units.")
     finally:
         app.close()
@@ -233,7 +264,8 @@ def cmd_prune(
     """Prune old LLM cache entries, sleep_runs history, and logs; checkpoint WAL (and optionally VACUUM)."""
     app = open_app(config)
     try:
-        with app.lock():
+        label = "Pruning index & running SQLite VACUUM…" if vacuum else "Pruning index & checkpointing WAL…"
+        with err_console.status(label), app.lock():
             removed = app.index.prune_maintenance(
                 llm_cache_days=cache_days,
                 llm_cache_max_rows=cache_max_rows,
@@ -361,16 +393,23 @@ def cmd_import_claude_mem(
     try:
         docs = import_claude_mem_db(db_path, subject=subject, limit=limit)
         rep = WakeReport()
-        with app.lock():
+        total = len(docs)
+        with _cli_progress(f"Importing {total} claude-mem observations…") as on_progress, app.wake_lock():
             existing = app.index.document_hashes("claude-mem")
-            for doc in docs:
+            pending_batch = []
+            for idx, doc in enumerate(docs, 1):
                 clean, redacted = _scrub_document(doc)
                 if existing.get(clean.id) == clean.content_hash:
                     rep.docs_unchanged += 1
-                    continue
-                rep.secrets_redacted += redacted
-                _ingest_document(app, clean, rep)
-                rep.docs_added += 1
+                else:
+                    rep.secrets_redacted += redacted
+                    pending_batch.append((clean, _build_chunks_for_doc(app, clean, rep)))
+                    rep.docs_added += 1
+                if pending_batch and (len(pending_batch) >= 64 or idx == total):
+                    _commit_doc_batch(app, pending_batch, rep)
+                    pending_batch.clear()
+                if idx == total or idx % 20 == 0:
+                    on_progress("import", idx, total, f"Importing claude-mem ({idx}/{total} observations)")
         console.print(
             f"Imported {rep.docs_added} claude-mem observations ({rep.docs_unchanged} unchanged, "
             f"{rep.chunks_written} chunks, {rep.secrets_redacted} secrets scrubbed) for review-only sleep."

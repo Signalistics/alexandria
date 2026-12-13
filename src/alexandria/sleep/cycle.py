@@ -356,11 +356,33 @@ def run_sleep(
             if control is not None:
                 control.check_pause_or_abort()
             signal_cands = candidates_from_signals(app, app.index.list_signals(status=SignalStatus.OPEN))
-            for cand, sig in signal_cands:
-                handle(cand)
-                with app.lock():
-                    app.index.set_signal_status(sig.id, SignalStatus.CONSUMED)
-                rep.signals_used += 1
+            if signal_cands:
+                total_sigs = len(signal_cands)
+                if control is not None:
+                    control.report(
+                        stage="signals",
+                        stage_done=0,
+                        stage_total=total_sigs,
+                        stage_unit="signals",
+                        message=f"Processing open signals (0/{total_sigs})…",
+                    )
+                for idx, (cand, sig) in enumerate(signal_cands, 1):
+                    if control is not None:
+                        control.check_pause_or_abort()
+                    a_d, p_d = handle(cand)
+                    with app.lock():
+                        app.index.set_signal_status(sig.id, SignalStatus.CONSUMED)
+                    rep.signals_used += 1
+                    if control is not None:
+                        if a_d or p_d:
+                            control.add_chunks_done(0, applied_delta=a_d, pending_delta=p_d)
+                        control.report(
+                            stage="signals",
+                            stage_done=idx,
+                            stage_total=total_sigs,
+                            stage_unit="signals",
+                            message=f"Processed signal {idx}/{total_sigs}: {cand.title[:50]}",
+                        )
 
             # Reconcile dirty units & propose ARCHIVE for orphaned units.
             if control is not None:
@@ -368,7 +390,7 @@ def run_sleep(
                 control.report(stage="reconcile", message="Reconciling dirty units…")
             with app.lock():
                 dirty_subjects = {u.subject for u in app.index.dirty_units()}
-                pr = reconcile_dirty_and_prune(app, run_id)
+                pr = reconcile_dirty_and_prune(app, run_id, control=control)
                 rep.dirty_reconciled = pr.dirty_reconciled
                 rep.archive_proposals = len(pr.archive_proposals)
                 rep.pending += rep.archive_proposals

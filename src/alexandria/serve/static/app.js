@@ -938,7 +938,8 @@
       if (st === "running" || st === "paused" || st === "abandoning") {
         const icon = st === "running" ? "●" : st === "paused" ? "⏸" : "■";
         const label = job.kind || "job";
-        const pctTxt = job.chunks_total > 0 ? ` ${pct.toFixed(0)}%` : "";
+        const hasTotal = job.stage_total > 0 || job.chunks_total > 0;
+        const pctTxt = hasTotal ? ` ${pct.toFixed(0)}%` : "";
         const etaTxt = st === "running" && etaStr ? ` · ${etaStr}` : "";
         pill.textContent = `${icon} ${label}${pctTxt}${etaTxt}`;
         pill.className = `job-pill admin-only${st !== "running" ? ` ${st}` : ""}`;
@@ -1002,10 +1003,16 @@
 
     $("job-message").textContent = job.message || "Idle";
     const parts = [];
-    if (job.chunks_total > 0) {
-      parts.push(`${job.chunks_done}/${job.chunks_total} chunks (${pct.toFixed(1)}%)`);
+    const unitLbl = job.kind === "reindex" ? "items" : "chunks";
+    if (job.stage_total > 0) {
+      parts.push(`${job.stage_done}/${job.stage_total} ${job.stage_unit || "items"} (${pct.toFixed(1)}%)`);
+      if (job.chunks_total > 0) {
+        parts.push(`${job.chunks_done}/${job.chunks_total} ${unitLbl}`);
+      }
+    } else if (job.chunks_total > 0) {
+      parts.push(`${job.chunks_done}/${job.chunks_total} ${unitLbl} (${pct.toFixed(1)}%)`);
     } else if (job.chunks_done > 0) {
-      parts.push(`${job.chunks_done} chunks`);
+      parts.push(`${job.chunks_done} ${unitLbl}`);
     }
     if (job.chunks_per_min) {
       parts.push(`${job.chunks_per_min}/min`);

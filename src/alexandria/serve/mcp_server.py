@@ -421,8 +421,9 @@ def build_mcp_server(
         caller = current_caller(ctx, "mcp:run_ingest")
         if not caller.is_reviewer:
             raise ToolError("run_ingest requires reviewer or admin role; this caller is read-only")
-        rep = run_wake(app)
-        return rep.__dict__
+        with app.jobs.track_foreground("wake") as ctrl:
+            rep = run_wake(app, control=ctrl)
+            return rep.__dict__
 
     def _require_reviewer_mcp(ctx: Context | None, action: str) -> Caller:
         caller = current_caller(ctx, action)
@@ -499,6 +500,12 @@ def build_mcp_server(
     def run_sleep(ctx: Context | None = None) -> dict[str, Any]:
         """Run one sleep curation cycle (reviewer/admin only)."""
         _require_reviewer_mcp(ctx, "mcp:run_sleep")
-        return run_sleep_cycle(app).stats()
+        with app.jobs.track_foreground("sleep") as ctrl:
+            rep = run_sleep_cycle(
+                app,
+                control=ctrl,
+                progress=(lambda msg: ctrl.report(message=msg)) if ctrl is not None else None,
+            )
+            return rep.stats()
 
     return mcp

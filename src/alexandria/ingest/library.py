@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import zipfile
+from collections.abc import Callable
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -213,14 +214,19 @@ def read_document_text(path: Path) -> tuple[str | None, dict[str, object], str, 
     return None, {}, raw.strip(), None
 
 
-def scan_library(src: SourceConfig, root: Path) -> list[RawDocument]:
+def scan_library(
+    src: SourceConfig,
+    root: Path,
+    *,
+    on_progress: Callable[[int, int, str], None] | None = None,
+) -> list[RawDocument]:
     """Scan a general library or intake folder read-only (blocking symlink escapes & secret files)."""
     if not root.exists():
         return []
     root_resolved = root.resolve()
     include = src.include or DEFAULT_INCLUDE
     source_acl = normalize(src.acl)
-    docs: list[RawDocument] = []
+    candidates: list[tuple[Path, Path, str]] = []
 
     for dirpath, dirs, names in os.walk(root):
         dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_DIRS and not d.startswith(".")]
@@ -236,38 +242,47 @@ def scan_library(src: SourceConfig, root: Path) -> list[RawDocument]:
                 continue
             if not _matches_any(rel, name, include):
                 continue
-            try:
-                title, fm, text, explicit_date = read_document_text(resolved)
-            except Exception as exc:
-                log.warning("Skipping unreadable document %s: %s", path, exc)
-                continue
-            if not text:
-                continue
-            try:
-                mtime = datetime.datetime.fromtimestamp(resolved.stat().st_mtime, tz=datetime.UTC)
-            except OSError:
-                continue
-            effective_date = explicit_date or mtime
-            subj = src.subject if src.subject_mode == "fixed" else subject_of(rel, src.subject)
-            distill_mode = src.resolve_distill_mode(bucket="library", rel_path=rel)
-            docs.append(
-                RawDocument(
-                    source=src.name,
-                    connector="library",
-                    uri=rel,
-                    title=title or path.stem.replace("-", " ").replace("_", " ").strip(),
-                    text=text,
-                    subject=subj,
-                    topic=str(fm.get("topic")).strip() if fm.get("topic") else None,
-                    bucket="library",
-                    author=str(fm.get("author")).strip() if fm.get("author") else None,
-                    effective_date=effective_date,
-                    created_at=explicit_date or mtime,
-                    updated_at=mtime,
-                    acl=list(source_acl),
-                    trust=src.resolved_trust(),
-                    distill_mode=distill_mode,
-                    front_matter=fm,
-                )
+            candidates.append((resolved, path, rel))
+
+    docs: list[RawDocument] = []
+    total_files = len(candidates)
+    for idx, (resolved, path, rel) in enumerate(candidates, 1):
+        if on_progress is not None and (
+            idx == 1 or idx == total_files or idx % 20 == 0 or path.suffix.lower() in {".pdf", ".docx"}
+        ):
+            on_progress(idx, total_files, rel)
+        try:
+            title, fm, text, explicit_date = read_document_text(resolved)
+        except Exception as exc:
+            log.warning("Skipping unreadable document %s: %s", path, exc)
+            continue
+        if not text:
+            continue
+        try:
+            mtime = datetime.datetime.fromtimestamp(resolved.stat().st_mtime, tz=datetime.UTC)
+        except OSError:
+            continue
+        effective_date = explicit_date or mtime
+        subj = src.subject if src.subject_mode == "fixed" else subject_of(rel, src.subject)
+        distill_mode = src.resolve_distill_mode(bucket="library", rel_path=rel)
+        docs.append(
+            RawDocument(
+                source=src.name,
+                connector="library",
+                uri=rel,
+                title=title or path.stem.replace("-", " ").replace("_", " ").strip(),
+                text=text,
+                subject=subj,
+                topic=str(fm.get("topic")).strip() if fm.get("topic") else None,
+                bucket="library",
+                author=str(fm.get("author")).strip() if fm.get("author") else None,
+                effective_date=effective_date,
+                created_at=explicit_date or mtime,
+                updated_at=mtime,
+                acl=list(source_acl),
+                trust=src.resolved_trust(),
+                distill_mode=distill_mode,
+                front_matter=fm,
             )
+        )
     return docs

@@ -16,6 +16,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from .. import __version__
 from ..auto import Scheduler
 from ..config import save_config
 from ..errors import AlexandriaError, AuthError, ForbiddenError
@@ -387,7 +388,7 @@ def create_app(app: App) -> FastAPI:
             app.webhooks.stop()
             scheduler.stop()
 
-    api = FastAPI(title=f"{app.cfg.name} — Alexandria Engine", version="0.1.1", lifespan=lifespan)
+    api = FastAPI(title=f"{app.cfg.name} — Alexandria Engine", version=__version__, lifespan=lifespan)
 
     def _enforce_csrf(request: Request) -> None:
         if _is_csrf_violation(request.method, request.headers, public_url=app.cfg.serve.public_url):
@@ -741,8 +742,9 @@ def create_app(app: App) -> FastAPI:
     @api.post("/api/ingest")
     def ingest_endpoint(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:ingest")
-        rep = run_wake(app)
-        return rep.__dict__
+        with app.jobs.track_foreground("wake") as ctrl:
+            rep = run_wake(app, control=ctrl)
+            return rep.__dict__
 
     def _resolve_drop_acl(requested: list[str] | None, caller: Caller) -> list[str]:
         if requested:
@@ -989,7 +991,13 @@ def create_app(app: App) -> FastAPI:
     @api.post("/api/sleep")
     def sleep_endpoint(caller: Caller = Depends(require_reviewer)) -> dict[str, Any]:
         app.index.log_call(caller.name, "api:sleep")
-        return run_sleep(app).stats()
+        with app.jobs.track_foreground("sleep") as ctrl:
+            rep = run_sleep(
+                app,
+                control=ctrl,
+                progress=(lambda msg: ctrl.report(message=msg)) if ctrl is not None else None,
+            )
+            return rep.stats()
 
     @api.get("/api/digest")
     def digest_endpoint(
