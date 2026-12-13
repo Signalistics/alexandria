@@ -2,7 +2,7 @@
 
 All notable changes to Alexandria Engine are documented in this file.
 
-## [Unreleased]
+## [0.1.3] - 2026-12-13
 
 ### Added
 - **Controllable `reindex` Background Job & Sliced Unit Embeddings (`alexandria.app`, `alexandria.jobs`, Web UI):**
@@ -22,6 +22,10 @@ All notable changes to Alexandria Engine are documented in this file.
 - **Outbound Standard Webhooks & Drop Deletion (`alexandria.webhooks`, `/api/webhooks/*`, `DELETE /api/drops`).**
 
 ### Changed
+- **Generic Trace Non-Distillation (`alexandria.config`, `alexandria.ingest.traces`, `alexandria.store.index`,
+  `alexandria.sleep.triage`, Settings API/UI):** all trace sources (`type: traces` or `trust: trace`) now resolve
+  unconditionally to `distill_mode=skip` and are excluded from `unconsolidated_chunks`, sleep triage, and Layer 2
+  distillation regardless of harness, source name, model, or pre-existing SQLite rows.
 - **Consolidation Speed & Prefix Caching (`alexandria.sleep`):** kept consolidation JSON schema static for server
   grammar/prefix caches and added parallel conflict-free same-subject consolidation waves.
 - **Web UI Theme:** applied unified dark primary theme across the bundled Web UI.
