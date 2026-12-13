@@ -71,9 +71,17 @@ class SourceConfig(BaseModel):
         frozen: bool = False,
     ) -> DistillMode:
         """Resolve whether a document is eligible for auto-distill, review-only, or skip."""
-        if not self.distill or superseded or archived or contested or frozen:
+        if (
+            not self.distill
+            or self.type == "traces"
+            or self.resolved_trust() == TrustLevel.TRACE
+            or superseded
+            or archived
+            or contested
+            or frozen
+        ):
             return DistillMode.SKIP
-        if self.resolved_trust() in (TrustLevel.TRACE, TrustLevel.EXTERNAL):
+        if self.resolved_trust() == TrustLevel.EXTERNAL:
             return DistillMode.REVIEW
         # Explicit path-glob overrides take precedence over bucket rules.
         for pattern, mode in self.distill_policy.items():

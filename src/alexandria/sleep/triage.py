@@ -6,7 +6,7 @@ import collections
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from ..model import Chunk, DistillMode
+from ..model import Chunk, DistillMode, TrustLevel
 
 if TYPE_CHECKING:
     from ..app import App
@@ -38,7 +38,12 @@ def plan_batches(
     groups: dict[tuple[bool, bool, str, str, tuple[str, ...]], list[Chunk]] = collections.defaultdict(list)
 
     for ch in raw:
-        if ch.distill_mode == DistillMode.SKIP or len(ch.text.strip()) < cfg.min_chunk_chars:
+        if (
+            ch.distill_mode == DistillMode.SKIP
+            or ch.connector == "traces"
+            or ch.trust == TrustLevel.TRACE
+            or len(ch.text.strip()) < cfg.min_chunk_chars
+        ):
             plan.skipped.append(ch.id)
             continue
         key = (

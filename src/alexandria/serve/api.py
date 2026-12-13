@@ -1204,7 +1204,7 @@ def create_app(app: App) -> FastAPI:
                     "name": s.name,
                     "type": s.type,
                     "acl": list(s.acl),
-                    "distill": s.distill,
+                    "distill": False if (s.type == "traces" or s.resolved_trust().value == "trace") else s.distill,
                     "distill_policy": {k: v.value for k, v in s.distill_policy.items()},
                 }
                 for s in app.cfg.sources
@@ -1313,7 +1313,11 @@ def create_app(app: App) -> FastAPI:
                 src = by_name.get(upd.name)
                 if src is None:
                     raise HTTPException(status_code=400, detail=f"unknown source: {upd.name!r}")
-                if upd.distill is not None and upd.distill != src.distill:
+                if src.type == "traces" or src.resolved_trust().value == "trace":
+                    if src.distill:
+                        src.distill = False
+                        policy_changed = True
+                elif upd.distill is not None and upd.distill != src.distill:
                     src.distill = upd.distill
                     policy_changed = True
                 if upd.distill_policy is not None and upd.distill_policy != src.distill_policy:

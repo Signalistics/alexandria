@@ -161,7 +161,8 @@ def test_resumed_active_trace_is_not_deleted_on_wake(tmp_path: Path) -> None:
     os.utime(tr, (fresh_ts, fresh_ts))
     rep2 = run_wake(app)
     assert rep2.docs_deleted == 0
-    assert app.index.count_unconsolidated_chunks() >= 1
+    assert len(app.index.list_documents(include_traces=True)) == 1
+    assert app.index.count_unconsolidated_chunks() == 0
     app.close()
 
 

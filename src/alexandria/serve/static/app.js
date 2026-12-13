@@ -1197,6 +1197,7 @@
       srcBox.innerHTML = (s.sources || [])
         .map((src) => {
           const isVault = src.type === "vault";
+          const isTraces = src.type === "traces";
           const policy = src.distill_policy || {};
           const bucketSelects = isVault
             ? `<div class="policy-grid">${VAULT_BUCKETS.map((b) => {
@@ -1210,12 +1211,17 @@
                 </label>`;
               }).join("")}</div>`
             : "";
+          const distillControl = isTraces
+            ? `<label class="facet checkbox-facet muted" title="Traces are never distilled regardless of harness or model">
+                <input type="checkbox" class="src-distill-chk" data-source="${esc(src.name)}" disabled /> Never distilled (traces)
+              </label>`
+            : `<label class="facet checkbox-facet">
+                <input type="checkbox" class="src-distill-chk" data-source="${esc(src.name)}"${src.distill ? " checked" : ""} /> Distill
+              </label>`;
           return `<div class="settings-source-row" data-source-name="${esc(src.name)}">
             <div class="settings-source-head">
               <div><strong>${esc(src.name)}</strong> <span class="badge">${esc(src.type)}</span> <span class="muted mono small">${esc((src.acl || []).join(", "))}</span></div>
-              <label class="facet checkbox-facet">
-                <input type="checkbox" class="src-distill-chk" data-source="${esc(src.name)}"${src.distill ? " checked" : ""} /> Distill
-              </label>
+              ${distillControl}
             </div>
             ${bucketSelects}
           </div>`;

@@ -1574,6 +1574,7 @@ class Index:
                 """
                 SELECT * FROM chunks
                 WHERE consolidated=0 AND distill_mode != 'skip'
+                  AND connector != 'traces' AND trust != 'trace'
                 ORDER BY
                   CASE bucket
                     WHEN 'reference' THEN 0
@@ -1584,7 +1585,6 @@ class Index:
                     WHEN 'inbox' THEN 5
                     ELSE 6
                   END ASC,
-                  CASE WHEN connector = 'traces' THEN 1 ELSE 0 END ASC,
                   COALESCE(effective_date, ''),
                   rowid ASC
                 LIMIT ?
@@ -1596,7 +1596,11 @@ class Index:
     def count_unconsolidated_chunks(self) -> int:
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) FROM chunks WHERE consolidated=0 AND distill_mode != 'skip'"
+                """
+                SELECT COUNT(*) FROM chunks
+                WHERE consolidated=0 AND distill_mode != 'skip'
+                  AND connector != 'traces' AND trust != 'trace'
+                """
             ).fetchone()
             return int(row[0])
 
@@ -2010,7 +2014,11 @@ class Index:
             ).fetchone()[0]
             chunks = self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
             uncons = self._conn.execute(
-                "SELECT COUNT(*) FROM chunks WHERE consolidated=0 AND distill_mode != 'skip'"
+                """
+                SELECT COUNT(*) FROM chunks
+                WHERE consolidated=0 AND distill_mode != 'skip'
+                  AND connector != 'traces' AND trust != 'trace'
+                """
             ).fetchone()[0]
             units = self._conn.execute("SELECT COUNT(*) FROM units WHERE status='active'").fetchone()[0]
             dirty_units = self._conn.execute("SELECT COUNT(*) FROM units WHERE dirty=1 AND status='active'").fetchone()[

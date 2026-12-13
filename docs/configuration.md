@@ -11,7 +11,7 @@ Supported source types:
   (`reference/`, `records/`, `plans/`, `inbox/`), and built-in `vault-lint` (`lint_profile: obsidian | alexandria | off`).
 - `library`: General document or intake folder (`.md`, `.txt`, `.rst`, `.pdf`, `.docx`, `.html`).
 - `traces`: Condensed AI agent session transcripts (`claude_code`, `antigravity`, `omp`, `messages`, or `auto`).
-  Raw trace documents are permanently excluded from search/ask; distilled lessons always require human review.
+  Raw trace documents are permanently excluded from search/ask and are never distilled into Layer 2 regardless of harness or model.
 
 Per-source `distill_policy` maps bucket names or path globs (`auto`, `review`, or `skip`) to control
 which documents auto-apply vs. wait for human review:

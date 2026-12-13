@@ -1,8 +1,7 @@
 """Pluggable agent trace parsers (Antigravity, Claude Code, OMP, generic JSONL, claude-mem).
 
-Raw transcripts are condensed for the sleep curator only: never returned verbatim in search/ask,
-skipped until idle (`traces.idle_minutes`), secret-scrubbed, and every extracted unit waits for
-human review.
+Raw transcripts are skipped until idle (`traces.idle_minutes`), secret-scrubbed, permanently
+excluded from search/ask, and never distilled into Layer 2 regardless of harness or model.
 """
 
 from __future__ import annotations
@@ -407,7 +406,7 @@ def scan_traces(
                 updated_at=mtime,
                 acl=list(source_acl),
                 trust=TrustLevel.TRACE,
-                distill_mode=DistillMode.REVIEW,
+                distill_mode=DistillMode.SKIP,
                 metadata={"trace_path": rel, "agent": agent_name, "session": session_id},
             )
         )
@@ -465,7 +464,7 @@ def import_claude_mem_db(
                         updated_at=ts,
                         acl=list(source_acl),
                         trust=TrustLevel.TRACE,
-                        distill_mode=DistillMode.REVIEW,
+                        distill_mode=DistillMode.SKIP,
                         metadata={"imported_from": "claude-mem", "table": "observations", "obs_id": oid},
                     )
                 )

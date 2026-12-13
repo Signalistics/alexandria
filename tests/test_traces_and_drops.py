@@ -116,9 +116,10 @@ def test_scan_traces_idle_window_and_blocked_from_search(tmp_path: Path) -> None
     assert len(active_ids) == 1
     assert docs[0].subject == "homelab"
     assert docs[0].trust == TrustLevel.TRACE
-    assert docs[0].distill_mode == DistillMode.REVIEW
+    assert docs[0].distill_mode == DistillMode.SKIP
 
-    # Ingesting via wake stores chunks for sleep curation but NEVER returns them in search.
+    # Ingesting via wake stores trace chunks with distill_mode=skip, never queues them for sleep,
+    # and NEVER returns them in search.
     cfg = Config(
         data_dir=str(tmp_path / "data"),
         sources=[src],
@@ -128,7 +129,8 @@ def test_scan_traces_idle_window_and_blocked_from_search(tmp_path: Path) -> None
     app = App(cfg)
     rep = run_wake(app)
     assert rep.docs_added >= 1
-    assert app.index.count_unconsolidated_chunks() >= 1
+    assert len(app.index.all_chunks()) >= 1
+    assert app.index.count_unconsolidated_chunks() == 0
     assert hybrid_search(app.index, app.vectors, app.embedder, "migrations restarting workers", ["*"]) == []
     app.close()
 
@@ -184,3 +186,74 @@ def test_claude_mem_importer_and_push_drops_drift(tmp_path: Path) -> None:
     hits = hybrid_search(app.index, app.vectors, app.embedder, "logical replication failover", ["everyone"])
     assert len(hits) == 1 and hits[0].trust == TrustLevel.EXTERNAL
     app.close()
+
+
+def test_traces_never_distilled_for_any_harness_or_legacy_rows(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from alexandria.config import AuthConfig
+    from alexandria.serve.api import create_app
+    from alexandria.sleep.triage import plan_batches
+
+    harness_a = tmp_path / "future-harness-x"
+    harness_b = tmp_path / "custom-lib-traces"
+    harness_a.mkdir()
+    harness_b.mkdir()
+    (harness_a / "s1.jsonl").write_text(
+        json.dumps({"role": "user", "content": "Always verify backups before migrating production databases."}) + "\n",
+        encoding="utf-8",
+    )
+    (harness_b / "notes.md").write_text(
+        "# Imported Trace Log\n\nUSER: Never distill raw session logs regardless of harness or model.\n",
+        encoding="utf-8",
+    )
+
+    cfg = Config(
+        name="TraceNoDistill",
+        data_dir=str(tmp_path / "data"),
+        auth=AuthConfig(mode="none"),
+        traces=TracesConfig(idle_minutes=0),
+        sources=[
+            SourceConfig(name="future-harness-x", type="traces", path=str(harness_a), distill=True),
+            SourceConfig(
+                name="custom-trace-lib",
+                type="library",
+                path=str(harness_b),
+                trust=TrustLevel.TRACE,
+                distill=True,
+            ),
+        ],
+    )
+    cfg.config_dir = tmp_path
+    app = App(cfg)
+    try:
+        rep = run_wake(app)
+        assert rep.docs_added == 2
+        assert app.index.count_unconsolidated_chunks() == 0
+        assert app.index.unconsolidated_chunks(limit=50) == []
+        assert app.index.stats()["unconsolidated_chunks"] == 0
+        assert plan_batches(app).batches == []
+
+        # Even if legacy rows in SQLite still have distill_mode='review', traces stay excluded from sleep.
+        with app.index.tx() as conn:
+            conn.execute("UPDATE chunks SET distill_mode='review', consolidated=0")
+        assert app.index.count_unconsolidated_chunks() == 0
+        assert app.index.unconsolidated_chunks(limit=50) == []
+        assert app.index.stats()["unconsolidated_chunks"] == 0
+        assert plan_batches(app).batches == []
+
+        # Settings API cannot re-enable distill on trace sources.
+        client = TestClient(create_app(app))
+        got = client.get("/api/settings").json()
+        by_name = {s["name"]: s for s in got["sources"]}
+        assert by_name["future-harness-x"]["distill"] is False
+        assert by_name["custom-trace-lib"]["distill"] is False
+
+        patched = client.patch(
+            "/api/settings",
+            json={"sources": [{"name": "future-harness-x", "distill": True}]},
+        ).json()
+        by_name_after = {s["name"]: s for s in patched["settings"]["sources"]}
+        assert by_name_after["future-harness-x"]["distill"] is False
+    finally:
+        app.close()

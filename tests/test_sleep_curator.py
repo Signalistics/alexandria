@@ -310,20 +310,44 @@ def test_stale_approval_rejected_trace_needs_review_and_reconcile_archive(tmp_pa
     run_wake(app)
 
     rep1 = run_sleep(app, briefs=True, rehearsal=True)
-    # Vault reference ADD auto-applied; trace ADD held for review despite 0.99 confidence!
+    # Vault reference ADD auto-applied; traces are NEVER distilled regardless of distill=True.
     assert rep1.applied == 1
-    assert rep1.pending == 1
+    assert rep1.pending == 0
     assert rep1.probes_created == 1
 
-    pending = app.index.list_changes(status=ChangeStatus.PENDING)
-    assert len(pending) == 1
-    trace_chg = pending[0]
-    assert trace_chg.unit is not None and trace_chg.unit.title == "Ping Ops Before Deploy"
+    # Verify redact_trace_quotes still works for any legacy pending trace change in the review inbox.
+    from alexandria.model import Change, KnowledgeUnit, SourceRef, TrustLevel, UnitKind, UnitStatus
 
-    # Approve trace change with optional quote redaction
-    approved = approve(app, trace_chg.id, by="reviewer", redact_trace_quotes=True)
+    trace_doc = next(d for d in app.index.list_documents(include_traces=True) if d.connector == "traces")
+    legacy_trace_unit = KnowledgeUnit(
+        kind=UnitKind.LESSON,
+        title="Ping Ops Before Deploy",
+        body="Always ping #ops before deploying billing.",
+        subject="ops",
+        topics=["deploy"],
+        sources=[
+            SourceRef(
+                doc_id=trace_doc.id,
+                doc_hash=trace_doc.content_hash,
+                uri=trace_doc.uri,
+                connector="traces",
+                trust=TrustLevel.TRACE,
+                quote="Always ping #ops before deploying billing.",
+            )
+        ],
+        status=UnitStatus.ACTIVE,
+    )
+    legacy_chg = Change(
+        run_id="run_legacy",
+        op=Op.ADD,
+        needs_review=True,
+        unit=legacy_trace_unit,
+        confidence=0.99,
+    )
+    app.index.save_change(legacy_chg)
+    approved = approve(app, legacy_chg.id, by="reviewer", redact_trace_quotes=True)
     assert approved.status == ChangeStatus.APPLIED
-    saved_trace_u = app.index.get_unit(trace_chg.unit.id)
+    saved_trace_u = app.index.get_unit(legacy_trace_unit.id)
     assert saved_trace_u is not None and saved_trace_u.sources[0].quote == ""
 
     # Test stale change rejection: delete source doc -> sleep proposes ARCHIVE; bump unit version -> approve fails!
